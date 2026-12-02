@@ -5,7 +5,7 @@ import uuid
 import random
 from typing import Annotated
 
-from fastapi import FastAPI, Depends, status, HTTPException, BackgroundTasks, Response
+from fastapi import FastAPI, Depends, logger, status, HTTPException, BackgroundTasks, Response
 from pydantic import BaseModel, Field
 from starlette.responses import JSONResponse
 from pathlib import Path

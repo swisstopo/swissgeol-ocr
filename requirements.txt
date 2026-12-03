@@ -1,5 +1,5 @@
 amazon-textract-caller
-backoff
+
 pymupdf >= 2.1
 reportlab
 python-dotenv

@@ -270,7 +270,7 @@ def split_text_doc(pdf_dir):
     page.insert_textbox(pymupdf.Rect(0, 0, 400, 20), "This is the first line")
     page.insert_textbox(pymupdf.Rect(0, 10, 400, 30), "This is the second line")
     page.insert_textbox(pymupdf.Rect(0, 20, 400, 40), "This is")
-    page.insert_textbox(pymupdf.Rect(50, 19, 400, 40), "line three")
+    page.insert_textbox(pymupdf.Rect(45, 19, 400, 40), "line three")
     page.insert_textbox(pymupdf.Rect(0, 30, 400, 50), "And this is")
     page.insert_textbox(pymupdf.Rect(62, 29, 400, 50), "line four")
     page.insert_textbox(pymupdf.Rect(0, 40, 400, 60), "This is the fifth line")

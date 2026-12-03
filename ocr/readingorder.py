@@ -126,15 +126,36 @@ def build_column_trees(leaf_nodes: list[ReadingOrderNode], index: RectQuadTreeOb
         ]
         if not mergeable:
             break
-        first, second = min(mergeable, key=lambda pair: merge_cost(*pair, index=index))
-        if first.rect.y0 <= second.rect.y0:
-            left, right = first, second
-        else:
-            left, right = second, first
+        first, second = min(
+            mergeable, key=lambda pair: merge_cost(*insertion_order(*pair), index=index)
+        )
+        left, right = insertion_order(first, second)
         nodes.remove(first)
         nodes.remove(second)
         nodes.append(ReadingOrderInnerNode(left, right, is_column=True))
     return nodes
+
+
+def insertion_order(first: ReadingOrderNode, second: ReadingOrderNode) -> tuple[ReadingOrderNode, ReadingOrderNode]:
+    """Order two nodes by reading order, so that the node that comes later in the reading order is returned second.
+
+    If the nodes are horizontally next to each other (y-coordinates overlap, x-coordinates don't), the node with the
+    lower x-coordinates comes first. Otherwise, the node with the higher top coordinate (y0) comes first.
+    """
+    if first.rect.y0 < second.rect.y1 and second.rect.y0 < first.rect.y1 and (
+        first.rect.x1 < second.rect.x0 or second.rect.x1 < first.rect.x0
+    ):
+        # The y-coordinates of both bounding boxes overlap and the x-coordinates don't, so these nodes are
+        # horizontally next to each other: the one with the lower x coordinates comes first.
+        if first.rect.x1 < second.rect.x0:
+            return first, second
+        return second, first
+
+    # The node with the higher top coordinate (y0) comes first,
+    # the node with the lower top coordinate comes later.
+    if first.rect.y0 <= second.rect.y0:
+        return first, second
+    return second, first
 
 
 def merge_cost(first: ReadingOrderNode, second: ReadingOrderNode, index: RectQuadTreeObjects | None = None) -> float:
@@ -142,15 +163,21 @@ def merge_cost(first: ReadingOrderNode, second: ReadingOrderNode, index: RectQua
 
     Negative values are possible (when the bounding boxes overlap) and preferred. Additionally, the bounding box
     areas of all lines that intersect the combined bounding box, but are not contained (as leaves) in first or
-    second, are added as a penalty (using the spatial index over all individual lines).
+    second, are added as a penalty (using the spatial index over all individual lines). A line only counts towards
+    this penalty if the y-coordinate of its midpoint is between combined.y0 and combined.y1, and if it is either
+    entirely above the last text line in second, or not entirely to the right of the last text line in second.
     """
     combined = pymupdf.Rect(first.rect).include_rect(second.rect)
     cost = combined.get_area() - first.area - second.area
     if index is not None:
+        last_line = second.leaves()[-1]
         contained = set(id(line) for line in first.leaves() + second.leaves())
         for item in index.query((combined.x0, combined.y0, combined.x1, combined.y1)):
             line = item.obj.line
-            if id(line) not in contained:
+            midpoint_y = (line.rect.y0 + line.rect.y1) / 2
+            if id(line) not in contained and combined.y0 <= midpoint_y <= combined.y1 and (
+                line.rect.y1 <= last_line.rect.y0 or line.rect.x0 < last_line.rect.x1
+            ):
                 cost += line.rect.get_area()
     return cost
 
@@ -164,23 +191,10 @@ def build_reading_order_tree(nodes: list[ReadingOrderNode], index: RectQuadTreeO
     coordinate becomes the right branch.
     """
     while len(nodes) > 1:
-        first, second = min(itertools.combinations(nodes, 2), key=lambda pair: merge_cost(*pair, index=index))
-        if first.rect.y0 < second.rect.y1 and second.rect.y0 < first.rect.y1 and (
-            first.rect.x1 < second.rect.x0 or second.rect.x1 < first.rect.x0
-        ):
-            # The y-coordinates of both bounding boxes overlap and the x-coordinates don't, so these nodes are
-            # horizontally next to each other: put the one with the lower x coordinates on the left branch.
-            if first.rect.x1 < second.rect.x0:
-                left, right = first, second
-            else:
-                left, right = second, first
-        else:
-            # The node with the higher top coordinate (y0) goes on the left branch,
-            # the node with the lower top coordinate goes on the right branch.
-            if first.rect.y0 <= second.rect.y0:
-                left, right = first, second
-            else:
-                left, right = second, first
+        first, second = min(
+            itertools.combinations(nodes, 2), key=lambda pair: merge_cost(*insertion_order(*pair), index=index)
+        )
+        left, right = insertion_order(first, second)
         nodes.remove(first)
         nodes.remove(second)
         nodes.append(ReadingOrderInnerNode(left, right, is_column=False))
@@ -206,7 +220,4 @@ def sort_lines(text_lines: list[TextLine]) -> list[ReadingOrderBlock]:
     index = build_spatial_index(leaf_nodes)
     columns = build_column_trees(leaf_nodes, index)
     tree = build_reading_order_tree(columns, index)
-    for block in collect_blocks(tree):
-        print([line.text for line in block.lines])
-        print([line.rect for line in block.lines])
     return collect_blocks(tree)

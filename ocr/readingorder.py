@@ -4,6 +4,7 @@ import itertools
 from abc import ABC, abstractmethod
 
 import pymupdf
+from fastquadtree import RectQuadTreeObjects
 
 from ocr.textline import TextLine
 from ocr.util import x_overlap
@@ -92,7 +93,22 @@ def can_merge_into_column(first: ReadingOrderNode, second: ReadingOrderNode) -> 
     return True
 
 
-def build_column_trees(leaf_nodes: list[ReadingOrderNode]) -> list[ReadingOrderNode]:
+def build_spatial_index(leaf_nodes: list[ReadingOrderNode]) -> RectQuadTreeObjects:
+    """Build a spatial index (quadtree) over the bounding boxes of all individual lines."""
+    all_rects = [node.rect for node in leaf_nodes]
+    bounds = (
+        min(rect.x0 for rect in all_rects),
+        min(rect.y0 for rect in all_rects),
+        max(rect.x1 for rect in all_rects),
+        max(rect.y1 for rect in all_rects),
+    )
+    index = RectQuadTreeObjects(bounds, capacity=8)
+    for node in leaf_nodes:
+        index.insert((node.rect.x0, node.rect.y0, node.rect.x1, node.rect.y1), node)
+    return index
+
+
+def build_column_trees(leaf_nodes: list[ReadingOrderNode], index: RectQuadTreeObjects | None = None) -> list[ReadingOrderNode]:
     """Pre-processing step: combine obvious columns into fixed binary trees.
 
     Uses the same greedy merge logic as build_reading_order_tree: repeatedly combine the two nodes with the smallest
@@ -110,7 +126,7 @@ def build_column_trees(leaf_nodes: list[ReadingOrderNode]) -> list[ReadingOrderN
         ]
         if not mergeable:
             break
-        first, second = min(mergeable, key=lambda pair: merge_cost(*pair, nodes=nodes))
+        first, second = min(mergeable, key=lambda pair: merge_cost(*pair, index=index))
         if first.rect.y0 <= second.rect.y0:
             left, right = first, second
         else:
@@ -121,27 +137,25 @@ def build_column_trees(leaf_nodes: list[ReadingOrderNode]) -> list[ReadingOrderN
     return nodes
 
 
-def merge_cost(first: ReadingOrderNode, second: ReadingOrderNode, nodes: list[ReadingOrderNode] | None = None) -> float:
+def merge_cost(first: ReadingOrderNode, second: ReadingOrderNode, index: RectQuadTreeObjects | None = None) -> float:
     """Area of the bounding box around both nodes, minus the sum of the areas of the individual nodes.
 
     Negative values are possible (when the bounding boxes overlap) and preferred. Additionally, the bounding box
     areas of all lines that intersect the combined bounding box, but are not contained (as leaves) in first or
-    second, are added as a penalty.
+    second, are added as a penalty (using the spatial index over all individual lines).
     """
     combined = pymupdf.Rect(first.rect).include_rect(second.rect)
     cost = combined.get_area() - first.area - second.area
-    if nodes is not None:
+    if index is not None:
         contained = set(id(line) for line in first.leaves() + second.leaves())
-        for node in nodes:
-            if node is first or node is second:
-                continue
-            for line in node.leaves():
-                if id(line) not in contained and combined.intersects(line.rect):
-                    cost += line.rect.get_area()
+        for item in index.query((combined.x0, combined.y0, combined.x1, combined.y1)):
+            line = item.obj.line
+            if id(line) not in contained:
+                cost += line.rect.get_area()
     return cost
 
 
-def build_reading_order_tree(nodes: list[ReadingOrderNode]) -> ReadingOrderNode:
+def build_reading_order_tree(nodes: list[ReadingOrderNode], index: RectQuadTreeObjects | None = None) -> ReadingOrderNode:
     """Combine the given nodes into a single binary tree.
 
     Repeatedly, the two nodes are combined where the area of the bounding box around both nodes minus the sum of the
@@ -150,7 +164,7 @@ def build_reading_order_tree(nodes: list[ReadingOrderNode]) -> ReadingOrderNode:
     coordinate becomes the right branch.
     """
     while len(nodes) > 1:
-        first, second = min(itertools.combinations(nodes, 2), key=lambda pair: merge_cost(*pair, nodes=nodes))
+        first, second = min(itertools.combinations(nodes, 2), key=lambda pair: merge_cost(*pair, index=index))
         if first.rect.y0 < second.rect.y1 and second.rect.y0 < first.rect.y1 and (
             first.rect.x1 < second.rect.x0 or second.rect.x1 < first.rect.x0
         ):
@@ -188,8 +202,10 @@ def collect_blocks(node: ReadingOrderNode) -> list[ReadingOrderBlock]:
 def sort_lines(text_lines: list[TextLine]) -> list[ReadingOrderBlock]:
     if not text_lines:
         return []
-    columns = build_column_trees([ReadingOrderLeaf(line) for line in text_lines])
-    tree = build_reading_order_tree(columns)
+    leaf_nodes = [ReadingOrderLeaf(line) for line in text_lines]
+    index = build_spatial_index(leaf_nodes)
+    columns = build_column_trees(leaf_nodes, index)
+    tree = build_reading_order_tree(columns, index)
     for block in collect_blocks(tree):
         print([line.text for line in block.lines])
         print([line.rect for line in block.lines])

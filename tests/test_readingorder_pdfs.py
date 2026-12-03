@@ -374,9 +374,9 @@ def interval_column_paragraph_doc(pdf_dir):
 
 def test_sort_lines_with_depths_and_paragraph(interval_column_paragraph_doc):
     _test_reading_order(interval_column_paragraph_doc, (
+        "1 "
         "10-20m "
         "20-30m "
-        "1 "  # even better would be to have this page number read first, but this is ok for now
         "brauner, siltigen bis stark siltigen Feinsand "
         "mit wechselndem Grobsand-Kiesanteil (vereinzelt bis reichlich) "
         "brauner, siltigen bis stark siltigen Feinsand mit wechselndem Grobsand-Kiesanteil "

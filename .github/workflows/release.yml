@@ -146,7 +146,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v9
+        uses: actions/checkout@v7
       - name: Setup node
         run: |
           npm install @octokit/rest

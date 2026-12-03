@@ -388,3 +388,51 @@ def test_sort_lines_with_depths_and_paragraph(interval_column_paragraph_doc):
         "Humus Sauberer Kies mit viel Sand"
     ))
 
+
+@pytest.fixture
+def single_column_with_interruption_doc(pdf_dir):
+    # Test case inspired by a page number "1" placed far to the left,
+    # vertically centered in the middle of a wrapped text column.
+    doc = pymupdf.Document()
+    page = doc.new_page()
+
+    rect_column = pymupdf.Rect(200, 100, 350, 300)
+    rect_page_number = pymupdf.Rect(50, 190, 80, 210)
+
+    # Main wrapped text column
+    page.insert_textbox(rect_column, (
+        "Die Landesgeologie von swisstopo ist das Kompetenzzentrum des Bundes für die Erhebung, Analyse, Lagerung "
+        "und Bereitstellung geologischer Daten von nationalem Interesse. Sie erarbeitet geologische Grundlagendaten, "
+        "2D- und 3D-Modelle und leitet das unterirdische Forschungslabor Mont Terri."
+    ))
+
+    # Single number in the vertical middle, far to the left
+    page.insert_textbox(rect_page_number, "1")
+
+    if pdf_dir:
+        doc.save(pdf_dir / "single_column_with_interruption.pdf")
+    return doc
+
+
+def test_sort_lines_single_column_with_interruption(single_column_with_interruption_doc):
+    text = single_column_with_interruption_doc[0].get_text("dict")
+
+    lines = [
+        _create_line(pymupdf.Rect(span['bbox']), span['text'])
+        for block in text['blocks']
+        for line in block['lines']
+        for span in line['spans']
+    ]
+
+    sorted_blocks = sort_lines(lines)
+    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
+
+    # Expected reading order: the isolated page number "1" comes first, then the column text.
+    expected_text = (
+        "1 Die Landesgeologie von swisstopo ist das Kompetenzzentrum des Bundes für die Erhebung, Analyse, Lagerung "
+        "und Bereitstellung geologischer Daten von nationalem Interesse. Sie erarbeitet geologische Grundlagendaten, "
+        "2D- und 3D-Modelle und leitet das unterirdische Forschungslabor Mont Terri."
+    )
+
+    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
+

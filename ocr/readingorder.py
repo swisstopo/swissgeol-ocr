@@ -1,9 +1,13 @@
-from dataclasses import dataclass
+from __future__ import annotations
+
+import itertools
+from abc import ABC, abstractmethod
 
 import pymupdf
+from fastquadtree import RectQuadTreeObjects
 
 from ocr.textline import TextLine
-from ocr.util import x_overlap, fast_intersection
+from ocr.util import x_overlap
 
 
 class ReadingOrderBlock:
@@ -20,205 +24,200 @@ class ReadingOrderBlock:
         return " ".join(line.text for line in self.lines)
 
 
-class TextLineReadingOrder:
-    def __init__(self, line: TextLine):
-        self.line = line
-        self.geometry = ReadingOrderGeometry(line.rect)
+class ReadingOrderNode(ABC):
+    """Abstract base class for a node of the binary reading order tree, with single text lines at the leaves."""
 
-
-class ReadingOrderGeometry:
-    def __init__(self, rect: pymupdf.Rect):
+    def __init__(self, rect: pymupdf.Rect, is_column: bool):
         self.rect = rect
+        self.area = rect.get_area()
+        self.is_column = is_column
 
-    @property
-    def x_middle(self) -> float:
-        return (self.rect.x0 + self.rect.x1) / 2
+    @abstractmethod
+    def leaves(self) -> list[TextLine]:
+        """Collect the text lines from the leaves of the tree, ordered from left to right."""
 
-    @property
-    def y_middle(self) -> float:
-        return (self.rect.y0 + self.rect.y1) / 2
 
-    @property
-    def top_middle(self):
-        return pymupdf.Point(self.x_middle, self.rect.y0)
+class ReadingOrderLeaf(ReadingOrderNode):
+    """A leaf node, containing a single text line."""
 
-    @property
-    def bottom_middle(self):
-        return pymupdf.Point(self.x_middle, self.rect.y1)
+    def __init__(self, line: TextLine):
+        super().__init__(pymupdf.Rect(line.rect), is_column=False)
+        self.line = line
 
-    @property
-    def sort_key(self):
-        """Sort bounding boxes from top to bottom and from left to right; top-to-bottom having a stronger influence."""
-        return self.rect.x0 + 2 * self.rect.y0
+    def leaves(self) -> list[TextLine]:
+        return [self.line]
 
-    def needs_to_come_before(self, other: "ReadingOrderGeometry") -> bool:
-        """Checks if text with this geometry must always come before text with the other geometry in the reading order.
 
-        This condition is stronger than following text columns or other reading order heuristics.
+class ReadingOrderInnerNode(ReadingOrderNode):
+    """An inner node, combining a left and a right child node.
 
-        Note that the transitive closure of this relation is NOT anti-reflexive! I.e. we can have, "B needs to come
-        before A", "C needs to come before B" and "A needs to come before C" at the same time! (See unit tests.)
-        """
-        # "center of mass" of this object's bounding box is to the top and to the left of the other "center of mass"
-        top_left_condition = (self.x_middle < other.x_middle and self.y_middle <= other.y_middle) or (
-            self.x_middle <= other.x_middle and self.y_middle < other.y_middle
+    Inner nodes created by the column pre-processing step (see build_column_trees) are marked with is_column=True, so
+    that they can become separate ReadingOrderBlocks in the final result. When a column node is merged with another
+    node, the merged node keeps the is_column flag, so that column blocks always remain contiguous.
+    """
+
+    def __init__(self, left: ReadingOrderNode, right: ReadingOrderNode, is_column: bool = False):
+        super().__init__(pymupdf.Rect(left.rect).include_rect(right.rect), is_column)
+        self.left = left
+        self.right = right
+
+    def leaves(self) -> list[TextLine]:
+        return self.left.leaves() + self.right.leaves()
+
+
+def line_heights(node: ReadingOrderNode) -> list[float]:
+    """The heights of the individual text lines in this node."""
+    return [line.rect.height for line in node.leaves()]
+
+
+def can_merge_into_column(first: ReadingOrderNode, second: ReadingOrderNode) -> bool:
+    """Check if two nodes can be combined into an obvious column tree.
+
+    Both nodes must be vertically close, well-aligned (significant horizontal overlap) and the combined bounding box
+    must not contain too much "empty" space (e.g. because it covers a large part of a neighbouring column).
+    """
+    if max(first.rect.y0, second.rect.y0) - min(first.rect.y1, second.rect.y1) > min(line_heights(first) + line_heights(second)) / 2:
+        # The vertical gap between the two nodes is too large.
+        return False
+
+    combined = pymupdf.Rect(first.rect).include_rect(second.rect)
+    individual_area = sum(line.rect.get_area() for line in first.leaves() + second.leaves())
+    if combined.get_area() > 2 * individual_area:
+        # The combined bounding box is too large compared to the individual lines.
+        return False
+
+    if x_overlap(first.rect, second.rect) < 0.8 * min(first.rect.width, second.rect.width):
+        # The two nodes are not well-aligned horizontally.
+        return False
+
+    return True
+
+
+def build_spatial_index(leaf_nodes: list[ReadingOrderNode]) -> RectQuadTreeObjects:
+    """Build a spatial index (quadtree) over the bounding boxes of all individual lines."""
+    all_rects = [node.rect for node in leaf_nodes]
+    bounds = (
+        min(rect.x0 for rect in all_rects),
+        min(rect.y0 for rect in all_rects),
+        max(rect.x1 for rect in all_rects),
+        max(rect.y1 for rect in all_rects),
+    )
+    index = RectQuadTreeObjects(bounds, capacity=8)
+    for node in leaf_nodes:
+        index.insert((node.rect.x0, node.rect.y0, node.rect.x1, node.rect.y1), node)
+    return index
+
+
+def build_column_trees(leaf_nodes: list[ReadingOrderNode], index: RectQuadTreeObjects | None = None) -> list[ReadingOrderNode]:
+    """Pre-processing step: combine obvious columns into fixed binary trees.
+
+    Uses the same greedy merge logic as build_reading_order_tree: repeatedly combine the two nodes with the smallest
+    merge cost, as long as they satisfy the column conditions (see can_merge_into_column). The node with the higher
+    top coordinate (y0) goes on the left branch and the node with the lower top coordinate on the right branch. The
+    resulting trees are marked with is_column=True, so that they can become the ReadingOrderBlocks that are returned
+    by the sort_lines method. When no more merging is possible, the list of all trees constructed so far is returned.
+    """
+    nodes = list(leaf_nodes)
+    while len(nodes) > 1:
+        mergeable = [
+            (first, second)
+            for first, second in itertools.combinations(nodes, 2)
+            if can_merge_into_column(first, second)
+        ]
+        if not mergeable:
+            break
+        first, second = min(
+            mergeable, key=lambda pair: merge_cost(*insertion_order(*pair), index=index)
         )
+        left, right = insertion_order(first, second)
+        nodes.remove(first)
+        nodes.remove(second)
+        nodes.append(ReadingOrderInnerNode(left, right, is_column=True))
+    return nodes
 
-        # - "center of mass" for this object is to the left of the entire other bounding box
-        # - this object's "center of mass" is above the other object's bottom
-        #   OR the top of this object is above the other object's "center of mass"
-        left_condition = self.x_middle < other.rect.x0 and (
-            self.y_middle < other.rect.y1 or self.rect.y0 < other.y_middle
+
+def insertion_order(first: ReadingOrderNode, second: ReadingOrderNode) -> tuple[ReadingOrderNode, ReadingOrderNode]:
+    """Order two nodes by reading order, so that the node that comes later in the reading order is returned second.
+
+    If the nodes are horizontally next to each other (y-coordinates overlap, x-coordinates don't), the node with the
+    lower x-coordinates comes first. Otherwise, the node with the higher top coordinate (y0) comes first.
+    """
+    if first.rect.y0 < second.rect.y1 and second.rect.y0 < first.rect.y1 and (
+        first.rect.x1 < second.rect.x0 or second.rect.x1 < first.rect.x0
+    ):
+        # The y-coordinates of both bounding boxes overlap and the x-coordinates don't, so these nodes are
+        # horizontally next to each other: the one with the lower x coordinates comes first.
+        if first.rect.x1 < second.rect.x0:
+            return first, second
+        return second, first
+
+    # The node with the higher top coordinate (y0) comes first,
+    # the node with the lower top coordinate comes later.
+    if first.rect.y0 <= second.rect.y0:
+        return first, second
+    return second, first
+
+
+def merge_cost(first: ReadingOrderNode, second: ReadingOrderNode, index: RectQuadTreeObjects | None = None) -> float:
+    """Area of the bounding box around both nodes, minus the sum of the areas of the individual nodes.
+
+    Negative values are possible (when the bounding boxes overlap) and preferred. Additionally, the bounding box
+    areas of all lines that intersect the combined bounding box, but are not contained (as leaves) in first or
+    second, are added as a penalty (using the spatial index over all individual lines). A line only counts towards
+    this penalty if the y-coordinate of its midpoint is between combined.y0 and combined.y1, and if it is either
+    entirely above the last text line in second, or not entirely to the right of the last text line in second.
+    """
+    combined = pymupdf.Rect(first.rect).include_rect(second.rect)
+    cost = combined.get_area() - first.area - second.area
+    if index is not None:
+        last_line = second.leaves()[-1]
+        contained = set(id(line) for line in first.leaves() + second.leaves())
+        for item in index.query((combined.x0, combined.y0, combined.x1, combined.y1)):
+            line = item.obj.line
+            midpoint_y = (line.rect.y0 + line.rect.y1) / 2
+            if id(line) not in contained and combined.y0 <= midpoint_y <= combined.y1 and (
+                line.rect.y1 <= last_line.rect.y0 or line.rect.x0 < last_line.rect.x1
+            ):
+                cost += line.rect.get_area()
+    return cost
+
+
+def build_reading_order_tree(nodes: list[ReadingOrderNode], index: RectQuadTreeObjects | None = None) -> ReadingOrderNode:
+    """Combine the given nodes into a single binary tree.
+
+    Repeatedly, the two nodes are combined where the area of the bounding box around both nodes minus the sum of the
+    areas of the individual nodes is smallest (negative values allowed and preferred, i.e. overlapping nodes take
+    priority). The node with the higher top coordinate (y0) becomes the left branch and the node with the lower top
+    coordinate becomes the right branch.
+    """
+    while len(nodes) > 1:
+        first, second = min(
+            itertools.combinations(nodes, 2), key=lambda pair: merge_cost(*insertion_order(*pair), index=index)
         )
-
-        # Same as before, but with x and y axes reversed.
-        # - "center of mass" for this object is above the entire other bounding box
-        # - etc...
-        top_condition = self.y_middle < other.rect.y0 and (
-            self.x_middle < other.rect.x1 or self.rect.x0 < other.x_middle
-        )
-
-        return top_left_condition or left_condition or top_condition
-
-    def distance_after(self, other: "ReadingOrderGeometry") -> float:
-        left = self.rect.top_left.distance_to(other.rect.bottom_left)
-        middle = self.top_middle.distance_to(other.bottom_middle)
-        right = self.rect.top_right.distance_to(other.rect.bottom_right)
-        return min(left, middle, right)
+        left, right = insertion_order(first, second)
+        nodes.remove(first)
+        nodes.remove(second)
+        nodes.append(ReadingOrderInnerNode(left, right, is_column=False))
+    return nodes[0]
 
 
-@dataclass
-class ReadingOrderColumn:
-    rect: pymupdf.Rect
-    bottom_of_first_line: float
-    top_of_last_line: float
+def collect_blocks(node: ReadingOrderNode) -> list[ReadingOrderBlock]:
+    """Collect the reading order blocks from a binary tree.
 
-    def add_line_before(self, line: TextLine) -> "ReadingOrderColumn":
-        return ReadingOrderColumn(
-            rect=pymupdf.Rect(self.rect).include_rect(line.rect),
-            bottom_of_first_line=line.rect.y1,
-            top_of_last_line=self.top_of_last_line
-        )
-
-    def is_interrupted_by(self, rect: pymupdf.Rect) -> bool:
-        y_middle = (rect.y0 + rect.y1) / 2
-        return fast_intersection(rect, self.rect) and self.bottom_of_first_line < y_middle < self.top_of_last_line
-
-    def can_be_extended_by(self, geometry: ReadingOrderGeometry) -> bool:
-        return (
-            geometry.y_middle > self.top_of_last_line and  # below this column
-            geometry.rect.y0 - self.rect.y1 < (self.rect.height + geometry.rect.height) and  # not too far below this column
-            (
-                # a narrow text line at the left/right edge of this column should not be accepted
-                x_overlap(self.rect, geometry.rect) > 0.8 * geometry.rect.width or
-                # a line making the column wider should be accepted
-                x_overlap(self.rect, geometry.rect) > 0.9 * self.rect.width
-            )
-        )
-
-    def is_accurately_extended_by(self, geometry: ReadingOrderGeometry) -> bool:
-        return self.can_be_extended_by(geometry) and (
-            x_overlap(self.rect, geometry.rect) > 0.6 * max(self.rect.width, geometry.rect.width)
-        ) and (
-            self.rect.y1 < geometry.rect.y1  #strictly below
-        )
-
-    @classmethod
-    def current_column(
-            cls,
-            current_line: TextLineReadingOrder,
-            preceding_lines: list[TextLineReadingOrder],
-            all_lines: set[TextLineReadingOrder]
-    ) -> "ReadingOrderColumn":
-        other_lines = all_lines.copy()
-        other_lines.remove(current_line)
-        column = ReadingOrderColumn(
-            rect=current_line.geometry.rect,
-            bottom_of_first_line=current_line.geometry.rect.y1,
-            top_of_last_line=current_line.geometry.rect.y0
-        )
-        accurate_extension_count = sum(
-            1 for line in other_lines if column.is_accurately_extended_by(line.geometry)
-        )
-        # Follow the preceding lines, in the reverse order of the reading order that was established so far.
-        for line in reversed(preceding_lines):
-            new_column = column.add_line_before(line.line)
-            other_lines.remove(line)
-
-            if any(new_column.is_interrupted_by(other_line.geometry.rect) for other_line in other_lines):
-                # No other lines that don't belong to the column are allowed to be significantly within the column.
-                break
-
-            new_accurate_extension_count = sum(
-                1 for line in other_lines if new_column.is_accurately_extended_by(line.geometry)
-            )
-            if new_accurate_extension_count < accurate_extension_count:
-                # If we have fewer lines down below that accurately extend the current column, then we stop the loop
-                # and return the last column (with more lines down below that accurately extend).
-                break
-            accurate_extension_count = new_accurate_extension_count
-
-            column = new_column
-
-        return column
-
-
-def starting_line_for_next_block(remaining_lines: set[TextLineReadingOrder]) -> None | TextLineReadingOrder:
-    candidate_lines = remaining_lines.copy()
-    selected_line = None
-    while candidate_lines:
-        selected_line = min(candidate_lines, key=lambda line: line.geometry.sort_key)
-        candidate_lines.remove(selected_line)
-        candidate_lines = {
-            line for line in candidate_lines if line.geometry.needs_to_come_before(selected_line.geometry)
-        }
-    return selected_line
+    Subtrees that were created by the column pre-processing step (is_column=True) each become a separate
+    ReadingOrderBlock; individual lines that were not grouped into any column each become their own
+    ReadingOrderBlock.
+    """
+    if node.is_column or isinstance(node, ReadingOrderLeaf):
+        return [ReadingOrderBlock(node.leaves())]
+    return collect_blocks(node.left) + collect_blocks(node.right)
 
 
 def sort_lines(text_lines: list[TextLine]) -> list[ReadingOrderBlock]:
-    all_lines = {TextLineReadingOrder(line) for line in text_lines}
-    remaining_lines = all_lines.copy()
-    blocks = []
-
-    while remaining_lines:
-        current_line = starting_line_for_next_block(remaining_lines)
-        remaining_lines.remove(current_line)
-        current_block = [current_line]
-
-        while remaining_lines:
-            next_line = None
-
-            # add text lines that seem to continue the current column, even if they are further down (but not futher
-            # down than the current height of the column)
-            column = ReadingOrderColumn.current_column(current_line, current_block[:-1], all_lines)
-            in_column_lines = {line for line in remaining_lines if column.can_be_extended_by(line.geometry)}
-            if len(in_column_lines):
-                highest_following = min(in_column_lines, key=lambda line: line.geometry.rect.y0)
-                candidates = {
-                    line for line in in_column_lines
-                    if line.geometry.needs_to_come_before(highest_following.geometry)
-                }
-                candidates.add(highest_following)
-                next_line = min(candidates, key=lambda line: line.geometry.rect.x0)
-
-            if not next_line:
-                # lines that are directly below the last line, either left-aligned, right-aligned or centered
-                following = {line for line in remaining_lines if line.geometry.distance_after(current_line.geometry) < 20}
-                if len(following):
-                    next_line = min(following, key=lambda line: line.geometry.rect.y0)
-
-            if not next_line:
-                break
-
-            current_line = next_line
-            remaining_lines.remove(current_line)
-
-            if any(line.geometry.needs_to_come_before(current_line.geometry) for line in remaining_lines):
-                remaining_lines.add(current_line)
-                break
-
-            current_block.append(current_line)
-
-        blocks.append(ReadingOrderBlock([line.line for line in current_block]))
-    return blocks
-
+    if not text_lines:
+        return []
+    leaf_nodes = [ReadingOrderLeaf(line) for line in text_lines]
+    index = build_spatial_index(leaf_nodes)
+    columns = build_column_trees(leaf_nodes, index)
+    tree = build_reading_order_tree(columns, index)
+    return collect_blocks(tree)

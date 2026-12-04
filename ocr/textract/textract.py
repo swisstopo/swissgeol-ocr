@@ -6,7 +6,6 @@ from pathlib import Path
 import botocore.exceptions
 import pymupdf
 import os
-import backoff
 from botocore.exceptions import ClientError
 from mypy_boto3_textract import TextractClient as Textractor
 import textractcaller.t_call as t_call
@@ -62,15 +61,6 @@ def textract(doc_path: Path, extractor: Textractor, tmp_file_path: Path, clip_re
         return text_lines_from_response(response, transform, page_height)
 
 
-def backoff_hdlr(details):
-    logging.info("Backing off {wait:0.1f} seconds after {tries} tries.".format(**details))
-
-
-@backoff.on_exception(backoff.expo,
-                      ClientError,
-                      on_backoff=backoff_hdlr,
-                      base=2,
-                      max_tries=3)
 def call_textract(extractor: Textractor, tmp_file_path: Path) -> dict | None:
     if os.path.getsize(tmp_file_path) >= 10 * 1024 * 1024:  # 10 MB
         logging.info("Page larger than 10MB. Skipping page.")

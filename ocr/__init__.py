@@ -75,15 +75,13 @@ class Processor:
         if hidden_ocgs:
             # Hidden OCGs cannot be reliably dealt with. The document ist most likely digitally-born anyway.
             logging.info("Hidden OCGs detected. Skipping processing.")
-            doc.save(self.output_path, deflate=True, garbage=3, use_objstms=1)
-            return in_page_count if in_page_count > 0 else None
-
-        for page_index, _ in enumerate(iter(doc)):
-            page_number = page_index + 1
-            if not self.debug_page or page_number == self.debug_page:
-                logging.info(f"{os.path.basename(in_path)}, page {page_number}/{in_page_count}")
-                self.process_page(page_index, doc, add_debug_page=bool(self.debug_page))
-                pymupdf.TOOLS.store_shrink(100)
+        else:
+            for page_index, _ in enumerate(iter(doc)):
+                page_number = page_index + 1
+                if not self.debug_page or page_number == self.debug_page:
+                    logging.info(f"{os.path.basename(in_path)}, page {page_number}/{in_page_count}")
+                    self.process_page(page_index, doc, add_debug_page=bool(self.debug_page))
+                    pymupdf.TOOLS.store_shrink(100)
 
         if self.debug_page:
             # only keep the debug page in its two versions (original + text-only)

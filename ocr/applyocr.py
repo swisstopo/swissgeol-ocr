@@ -7,6 +7,7 @@ from ocr.preprocess.crop import downscale_images_x2
 from ocr.readingorder import sort_lines
 from ocr.textline import TextLine
 from ocr.textract.textract import combine_text_lines, textract, clip_rects
+from ocr.util import copy_ocgs_to_new_doc
 from mypy_boto3_textract import TextractClient as Textractor
 from uuid import uuid4
 from pathlib import Path
@@ -29,6 +30,7 @@ def process_page(
     # create a single-page PDF document that can be modified if necessary, before being sent to AWS Textract
     textract_doc = pymupdf.Document()
     textract_doc.insert_pdf(doc, from_page=page.number, to_page=page.number)
+    copy_ocgs_to_new_doc(doc, textract_doc)  # copy OCGs from original document to the new single-page document
     textract_doc_path = OCR.tmp_file_path(tmp_path_prefix, "pdf")
 
     ten_mb = 10 * 1024 * 1024  # 10 MB

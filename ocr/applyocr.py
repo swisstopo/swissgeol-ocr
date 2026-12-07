@@ -27,8 +27,8 @@ def process_page(
     page.clean_contents()
 
     # create a single-page PDF document that can be modified if necessary, before being sent to AWS Textract
-    textract_doc = pymupdf.Document()
-    textract_doc.insert_pdf(doc, from_page=page.number, to_page=page.number)
+    textract_doc = pymupdf.open("pdf", doc.tobytes())
+    textract_doc.select([page.number])
     textract_doc_path = OCR.tmp_file_path(tmp_path_prefix, "pdf")
 
     ten_mb = 10 * 1024 * 1024  # 10 MB
@@ -48,16 +48,18 @@ def process_page(
             logging.info(f"  Downscale images was unsuccessful.")
             break
 
-    if os.path.getsize(textract_doc_path) < ten_mb:
+    final_size = os.path.getsize(textract_doc_path)
+    os.remove(textract_doc_path)
+
+    if final_size < ten_mb:
         page_ocr = OCR(
             textractor=extractor,
             confidence_threshold=confidence_threshold,
-            textract_doc_path=textract_doc_path,
+            textract_doc=textract_doc,
             mask=mask,
             tmp_path_prefix=tmp_path_prefix
         )
         lines_to_draw = page_ocr.apply_ocr()
-        os.remove(textract_doc_path)
         logging.info("  {} new lines found".format(len(lines_to_draw)))
         return lines_to_draw
     else:
@@ -70,16 +72,15 @@ class OCR:
             self,
             textractor: Textractor,
             confidence_threshold: float,
-            textract_doc_path: Path,
+            textract_doc: pymupdf.Document,
             mask: Mask,
             tmp_path_prefix: str
     ):
         self.textractor = textractor
         self.confidence_threshold = confidence_threshold
         # single-page PDF document that will be sent to AWS Textract
-        self.textract_doc_path = textract_doc_path
-        with pymupdf.Document(textract_doc_path) as doc:
-            self.page_rect = doc[0].rect
+        self.textract_doc = textract_doc
+        self.page_rect = textract_doc[0].rect
         self.mask = mask
         self.tmp_path_prefix = tmp_path_prefix
 
@@ -117,7 +118,7 @@ class OCR:
         final_clip_rects = clip_rects(self.page_rect)
         for final_clip_rect in final_clip_rects:
             new_lines = textract(
-                self.textract_doc_path,
+                self.textract_doc,
                 self.textractor,
                 self.tmp_file_path(self.tmp_path_prefix, "pdf"),
                 final_clip_rect

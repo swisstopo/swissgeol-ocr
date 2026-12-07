@@ -37,29 +37,28 @@ def text_lines_from_response(
     return [TextLine.from_textract(line, page_height, transform) for line in document.pages[0].lines]
 
 
-def textract(doc_path: Path, extractor: Textractor, tmp_file_path: Path, clip_rect: pymupdf.Rect) -> list[TextLine]:
-    with pymupdf.Document(doc_path) as doc:
-        page = doc[0]
-        page_height = page.rect.height  # height of the original, unrotated page, for computing the derotated_rect
-        clip_transformed = clip_rect * page.rect.torect(page.cropbox)
+def textract(doc: pymupdf.Document, extractor: Textractor, tmp_file_path: Path, clip_rect: pymupdf.Rect) -> list[TextLine]:
+    page = doc[0]
+    page_height = page.rect.height  # height of the original, unrotated page, for computing the derotated_rect
+    clip_transformed = clip_rect * page.rect.torect(page.cropbox)
 
-        # Even thought the documentation says that the cropbox is always contained in the mediabox, this is not always the
-        # case, e.g. 267123080-bp.pdf. The discrepancies are usually very small (floating point accuracy errors?). Even so,
-        # a trivial call such as page.set_cropbox(page.cropbox) will fail with an "CropBox not in MediaBox" error, if this
-        # is the case. To avoid such errors, we take an explicit intersection with the mediabox whenever we call
-        # page.set_cropbox(). Possibly related to: https://github.com/pymupdf/PyMuPDF/issues/1615
-        page.set_cropbox(clip_transformed.intersect(page.mediabox))
-        doc.save(tmp_file_path, deflate=True, garbage=3, use_objstms=1)
-        response = call_textract(extractor, tmp_file_path)
-        os.remove(tmp_file_path)
+    # Even thought the documentation says that the cropbox is always contained in the mediabox, this is not always the
+    # case, e.g. 267123080-bp.pdf. The discrepancies are usually very small (floating point accuracy errors?). Even so,
+    # a trivial call such as page.set_cropbox(page.cropbox) will fail with an "CropBox not in MediaBox" error, if this
+    # is the case. To avoid such errors, we take an explicit intersection with the mediabox whenever we call
+    # page.set_cropbox(). Possibly related to: https://github.com/pymupdf/PyMuPDF/issues/1615
+    page.set_cropbox(clip_transformed.intersect(page.mediabox))
+    doc.save(tmp_file_path, deflate=True, garbage=3, use_objstms=1)
+    response = call_textract(extractor, tmp_file_path)
+    os.remove(tmp_file_path)
 
-        if response is None:
-            return []
+    if response is None:
+        return []
 
-        # Matrix to transform Textract coordinates back to PyMuPDF coordinates
-        transform = textract_coordinate_transform(clip_rect=clip_rect)
+    # Matrix to transform Textract coordinates back to PyMuPDF coordinates
+    transform = textract_coordinate_transform(clip_rect=clip_rect)
 
-        return text_lines_from_response(response, transform, page_height)
+    return text_lines_from_response(response, transform, page_height)
 
 
 def backoff_hdlr(details):

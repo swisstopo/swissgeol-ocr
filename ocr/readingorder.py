@@ -142,6 +142,12 @@ class _PairQueue:
       doubled and the candidates are reevaluated. This avoids merging pairs with a large relative distance
       (where the merge cost lower bound tends to be unreliable) before considering closer pairs.
 
+    Pairs that can never be merged (according to is_mergeable, a pure predicate on the two immutable nodes) are
+    already filtered out when the pairs are generated, so that they neither occupy heap space nor trigger exact
+    merge cost computations. This keeps the heap small even when no pair can be merged at all (e.g. a grid of
+    labels that are vertically separated by more than their heights), where otherwise the horizon would be
+    expanded across the whole page and quadratic-sized heaps would be built before giving up.
+
     Each candidate pair is first pushed with a lower bound on the merge cost as the key (the combined bounding box
     area minus the individual areas; the penalty for intersected lines can only increase the actual merge cost).
     The first time a pair is popped, its exact merge cost is computed and it is pushed back with that exact key.
@@ -212,6 +218,7 @@ class _PairQueue:
                     id(other) > id(node)
                     and other in self.active
                     and entry.horizon <= _distance(node, other) < self.horizon
+                    and self.is_mergeable(node, other)
                 ):
                     self._push(node, other, _lower_bound(node, other))
             entry.horizon = self.horizon
@@ -228,7 +235,12 @@ class _PairQueue:
             area = (rect.x0 - self.horizon, rect.y0 - self.horizon, rect.x1 + self.horizon, rect.y1 + self.horizon)
             for item in self.node_index.query(area):
                 other = item.obj.node
-                if other is not node and other in self.active and _distance(node, other) < self.horizon:
+                if (
+                    other is not node
+                    and other in self.active
+                    and _distance(node, other) < self.horizon
+                    and self.is_mergeable(node, other)
+                ):
                     self._push(node, other, _lower_bound(node, other))
             self.entries[id(node)].horizon = self.horizon
 
@@ -263,8 +275,6 @@ class _PairQueue:
                         # The horizon might be too small to reliably identify the best pair: double the horizon,
                         # then reevaluate which pair to select (this pair is pushed back with its lower bound).
                         self._push(first, second, key)
-                        continue
-                    if not self.is_mergeable(first, second):
                         continue
                     cost = merge_cost(*insertion_order(first, second), index=self.index)
                     # Push the pair back with its exact merge cost as the key, so that it is popped again once no

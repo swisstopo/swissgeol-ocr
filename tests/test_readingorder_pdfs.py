@@ -9,7 +9,7 @@ import pymupdf
 import pytest
 from pymupdf import TEXT_ALIGN_CENTER, TEXT_ALIGN_RIGHT
 
-from ocr.readingorder import sort_lines, TextLine
+from ocr.readingorder import _PairQueue, can_merge_into_column, sort_lines, ReadingOrderLeaf, TextLine
 
 def _create_line(rect: pymupdf.Rect, text: str) -> TextLine:
     return TextLine(rect=rect, text=text, derotated_rect=pymupdf.Rect(), orientation=0, confidence=1, words=[])
@@ -388,3 +388,25 @@ def test_sort_lines_with_depths_and_paragraph(interval_column_paragraph_doc):
         "Humus Sauberer Kies mit viel Sand"
     ))
 
+
+def test_non_mergeable_pairs_are_filtered_before_enqueueing():
+    """Regression test: pairs that can never form a column must be filtered before enqueueing.
+
+    In a grid of labels that are vertically separated by more than their heights, no pair can ever be merged into
+    a column. The column preprocessing should then give up quickly, without expanding the distance horizon across
+    the whole page and building quadratic-sized heaps.
+    """
+    lines = [
+        _create_line(pymupdf.Rect(x * 110, y * 25, x * 110 + 80, y * 25 + 10), f"({x},{y})")
+        for x in range(10)
+        for y in range(10)
+    ]
+    nodes = [ReadingOrderLeaf(line) for line in lines]
+    queue = _PairQueue(nodes, index=None, is_mergeable=can_merge_into_column)
+
+    pair, _ = queue.pop_best()
+
+    assert pair is None
+    assert len(queue.heap) <= 2 * len(lines), (
+        f"Heap should stay small when no pairs can be merged, but it contains {len(queue.heap)} pairs"
+    )

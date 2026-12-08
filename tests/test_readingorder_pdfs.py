@@ -376,11 +376,11 @@ def test_sort_lines_with_depths_and_paragraph(interval_column_paragraph_doc):
     _test_reading_order(interval_column_paragraph_doc, (
         "1 "
         "10-20m "
-        "20-30m "
         "brauner, siltigen bis stark siltigen Feinsand "
         "mit wechselndem Grobsand-Kiesanteil (vereinzelt bis reichlich) "
         "brauner, siltigen bis stark siltigen Feinsand mit wechselndem Grobsand-Kiesanteil "
         "brauner, tonigen Kies mit viel Sand "
+        "20-30m "
         "Die tonig-siltigen Schwemmlehme haben eine relativ niedrige "
         "Scherfestigkeit und eine hohe Setzungsempfindlichkeit. "
         "Die sandigen Schwemmablagerungen haben wesentlich bessere Eigenschaften. "

@@ -79,7 +79,7 @@ def can_merge_into_column(first: ReadingOrderNode, second: ReadingOrderNode) -> 
     Both nodes must be vertically close, well-aligned (significant horizontal overlap) and the combined bounding box
     must not contain too much "empty" space (e.g. because it covers a large part of a neighbouring column).
     """
-    if max(first.rect.y0, second.rect.y0) - min(first.rect.y1, second.rect.y1) > min(line_heights(first) + line_heights(second)) / 2:
+    if max(first.rect.y0, second.rect.y0) - min(first.rect.y1, second.rect.y1) > min(line_heights(first) + line_heights(second)):
         # The vertical gap between the two nodes is too large.
         return False
 

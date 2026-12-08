@@ -83,10 +83,9 @@ class Processor:
                     self.process_page(page_index, doc, add_debug_page=bool(self.debug_page))
                     pymupdf.TOOLS.store_shrink(100)
 
-        if self.debug_page:
-            # only keep the debug page in its two versions (original + text-only)
-            doc.delete_pages(range(0, self.debug_page - 1))
-            doc.delete_pages(range(2, doc.page_count))
+            if self.debug_page:
+                # only keep the debug page in its two versions (original + text-only)
+                doc.select([self.debug_page - 1, self.debug_page])
 
         doc.ez_save(self.output_path)
         doc.close()

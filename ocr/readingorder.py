@@ -65,7 +65,18 @@ class ReadingOrderInnerNode(ReadingOrderNode):
         self.right = right
 
     def leaves(self) -> list[TextLine]:
-        return self.left.leaves() + self.right.leaves()
+        # Avoid "return self.left.leaves() + self.right.leaves()" because greedy merges can create a tree whose depth 
+        # grows with the line count, for example in a column with gradually increasing line gaps. Recursively 
+        # collecting its leaves can exceed Python's recursion limit.
+        lines: list[TextLine] = []
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ReadingOrderLeaf):
+                lines.append(node.line)
+            else:
+                stack.extend((node.right, node.left))
+        return lines
 
 
 def line_heights(node: ReadingOrderNode) -> list[float]:
@@ -309,9 +320,15 @@ def collect_blocks(node: ReadingOrderNode) -> list[ReadingOrderBlock]:
     ReadingOrderBlock; individual lines that were not grouped into any column each become their own
     ReadingOrderBlock.
     """
-    if node.is_column or isinstance(node, ReadingOrderLeaf):
-        return [ReadingOrderBlock(node.leaves())]
-    return collect_blocks(node.left) + collect_blocks(node.right)
+    blocks = []
+    stack = [node]
+    while stack:
+        current = stack.pop()
+        if current.is_column or isinstance(current, ReadingOrderLeaf):
+            blocks.append(ReadingOrderBlock(current.leaves()))
+        else:
+            stack.extend((current.right, current.left))
+    return blocks
 
 
 def sort_lines(text_lines: list[TextLine]) -> list[ReadingOrderBlock]:

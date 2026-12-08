@@ -1,7 +1,9 @@
 from __future__ import annotations
-
 import itertools
+import logging
+import math
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 import pymupdf
 from fastquadtree import RectQuadTreeObjects
@@ -93,9 +95,9 @@ def can_merge_into_column(first: ReadingOrderNode, second: ReadingOrderNode) -> 
     return True
 
 
-def build_spatial_index(leaf_nodes: list[ReadingOrderNode]) -> RectQuadTreeObjects:
-    """Build a spatial index (quadtree) over the bounding boxes of all individual lines."""
-    all_rects = [node.rect for node in leaf_nodes]
+def build_spatial_index(nodes: list[ReadingOrderNode]) -> RectQuadTreeObjects:
+    """Build a spatial index (quadtree) over the bounding boxes of the given nodes."""
+    all_rects = [node.rect for node in nodes]
     bounds = (
         min(rect.x0 for rect in all_rects),
         min(rect.y0 for rect in all_rects),
@@ -103,9 +105,34 @@ def build_spatial_index(leaf_nodes: list[ReadingOrderNode]) -> RectQuadTreeObjec
         max(rect.y1 for rect in all_rects),
     )
     index = RectQuadTreeObjects(bounds, capacity=8)
-    for node in leaf_nodes:
+    for node in nodes:
         index.insert((node.rect.x0, node.rect.y0, node.rect.x1, node.rect.y1), node)
     return index
+
+
+def _query_box(node: ReadingOrderNode, bound: float) -> pymupdf.Rect:
+    """Bounding box of the given node, expanded such that its area equals the given bound (if possible).
+
+    The merge cost of any pair is bounded from below by the area of the combined bounding box (the penalty for
+    intersected lines can only increase the cost), so a pair containing this node can only achieve a merge cost
+    below the bound if the other node's bounding box intersects this query box. The node is expanded by the same
+    amount in all four directions (horizontally and vertically), so any pair whose combined bounding box covers a
+    smaller area than the bound is guaranteed to be found. While the bound is still infinite (i.e. no pair has
+    been evaluated yet), an infinite query box is used, so all pairs are generated.
+    """
+    rect = node.rect
+    if math.isinf(bound):
+        return pymupdf.Rect(-math.inf, -math.inf, math.inf, math.inf)
+    if bound <= rect.get_area():
+        # The node's bounding box already covers a larger area than the bound, so the combined bounding box of
+        # every pair containing this node still intersects the node's bounding box (even if the boxes of the two
+        # nodes overlap, in which case the merge cost may be negative).
+        return rect
+    # Expand the node by the same margin m on all four sides until its area equals the bound:
+    # (width + 2m) * (height + 2m) = bound  =>  m = (sqrt((w+h)^2 + 4*(bound - w*h)) - (w+h)) / 2
+    w, h = rect.width, rect.height
+    margin = (math.sqrt((w + h) ** 2 + 4 * (bound - w * h)) - (w + h)) / 2 if (w + h) > 0 else math.inf
+    return pymupdf.Rect(rect.x0 - margin, rect.y0 - margin, rect.x1 + margin, rect.y1 + margin)
 
 
 def build_column_trees(leaf_nodes: list[ReadingOrderNode], index: RectQuadTreeObjects | None = None) -> list[ReadingOrderNode]:
@@ -118,22 +145,97 @@ def build_column_trees(leaf_nodes: list[ReadingOrderNode], index: RectQuadTreeOb
     by the sort_lines method. When no more merging is possible, the list of all trees constructed so far is returned.
     """
     nodes = list(leaf_nodes)
+    spatial_index = build_spatial_index(nodes)
     while len(nodes) > 1:
-        mergeable = [
-            (first, second)
-            for first, second in itertools.combinations(nodes, 2)
-            if can_merge_into_column(first, second)
-        ]
-        if not mergeable:
+        best_pair, _ = _find_best_pair(nodes, spatial_index, index, lambda first, second: can_merge_into_column(first, second))
+        if best_pair is None:
             break
-        first, second = min(
-            mergeable, key=lambda pair: merge_cost(*insertion_order(*pair), index=index)
-        )
+        first, second = best_pair
         left, right = insertion_order(first, second)
         nodes.remove(first)
         nodes.remove(second)
-        nodes.append(ReadingOrderInnerNode(left, right, is_column=True))
+        spatial_index.delete_by_object(first)
+        spatial_index.delete_by_object(second)
+        merged = ReadingOrderInnerNode(left, right, is_column=True)
+        nodes.append(merged)
+        spatial_index.insert((merged.rect.x0, merged.rect.y0, merged.rect.x1, merged.rect.y1), merged)
     return nodes
+
+
+def _find_best_pair(
+    nodes: list[ReadingOrderNode],
+    spatial_index: RectQuadTreeObjects,
+    index: RectQuadTreeObjects | None,
+    is_mergeable: Callable[[ReadingOrderNode, ReadingOrderNode], bool] = lambda first, second: True,
+) -> tuple[tuple[ReadingOrderNode, ReadingOrderNode] | None, float]:
+    """Find the mergeable pair of nodes with the smallest merge cost.
+
+    The candidate pairs are generated with a spatial index over the current nodes (see _candidate_pairs), which
+    only generates pairs of spatially near nodes, and they are processed in order of increasing lower bound on the
+    merge cost (the combined bounding box area minus the individual areas). Because the merge cost of a pair is
+    bounded from below by this lower bound (the penalty for intersected lines can only increase the cost), the
+    search can stop as soon as the lower bound of the next candidate is not smaller than the best merge cost found
+    so far, so most pairs never need their exact merge cost computed.
+    """
+    best_pair = None
+    best_cost = math.inf
+    # Generate the candidate pairs with the spatial index, sorted by the lower bound on their merge cost. The
+    # query box of each node is expanded such that its area equals the current best cost (see _query_box), so
+    # that only pairs that could potentially achieve a lower merge cost are generated.
+    candidates = sorted(
+        _candidate_pairs(nodes, spatial_index, bound=best_cost),
+        key=lambda pair: _lower_bound(pair[0], pair[1]),
+    )
+    for first, second in candidates:
+        if _lower_bound(first, second) >= best_cost:
+            # Since the candidates are sorted by this lower bound on the merge cost, no remaining pair can beat
+            # the best cost found so far.
+            break
+        if not is_mergeable(first, second):
+            continue
+        cost = merge_cost(*insertion_order(first, second), index=index)
+        if cost < best_cost:
+            best_cost = cost
+            best_pair = (first, second)
+            # Re-generate the candidates with the improved bound, so that pairs that can no longer beat the bound
+            # are not considered anymore.
+            candidates = sorted(
+                _candidate_pairs(nodes, spatial_index, bound=best_cost),
+                key=lambda pair: _lower_bound(pair[0], pair[1]),
+            )
+    return best_pair, best_cost
+
+
+def _lower_bound(first: ReadingOrderNode, second: ReadingOrderNode) -> float:
+    """Lower bound on the merge cost of a pair of nodes (the penalty for intersected lines can only increase it).
+
+    Computed as the area of the combined bounding box minus the individual areas, using pure arithmetic (without
+    constructing an intermediate pymupdf.Rect, which is expensive).
+    """
+    x0 = min(first.rect.x0, second.rect.x0)
+    y0 = min(first.rect.y0, second.rect.y0)
+    x1 = max(first.rect.x1, second.rect.x1)
+    y1 = max(first.rect.y1, second.rect.y1)
+    return (x1 - x0) * (y1 - y0) - first.area - second.area
+
+
+def _candidate_pairs(nodes: list[ReadingOrderNode], spatial_index: RectQuadTreeObjects, bound: float) -> set[tuple[ReadingOrderNode, ReadingOrderNode]]:
+    """Generate the candidate merge pairs that could potentially achieve a merge cost below the given bound.
+
+    The spatial index is queried with the query box of each node (see _query_box), and any two nodes whose query
+    boxes intersect become a candidate pair, so no pair that could beat the bound is missed. While the bound is
+    still infinite (i.e. no pair has been evaluated yet), an infinite query box is used, so all pairs are
+    generated.
+    """
+    candidates = set()
+    for node in nodes:
+        query_box = _query_box(node, bound)
+        for item in spatial_index.query((query_box.x0, query_box.y0, query_box.x1, query_box.y1)):
+            other = item.obj
+            if other is not node:
+                pair = (node, other) if id(node) < id(other) else (other, node)
+                candidates.add(pair)
+    return candidates
 
 
 def insertion_order(first: ReadingOrderNode, second: ReadingOrderNode) -> tuple[ReadingOrderNode, ReadingOrderNode]:
@@ -189,15 +291,25 @@ def build_reading_order_tree(nodes: list[ReadingOrderNode], index: RectQuadTreeO
     areas of the individual nodes is smallest (negative values allowed and preferred, i.e. overlapping nodes take
     priority). The node with the higher top coordinate (y0) becomes the left branch and the node with the lower top
     coordinate becomes the right branch.
+
+    Instead of evaluating all pairs of nodes, a spatial index over the current nodes is used to generate only
+    pairs of spatially near nodes (see _find_best_pair), and pairs whose combined bounding box area already
+    exceeds the best merge cost found so far are skipped without computing their exact merge cost.
     """
+    spatial_index = build_spatial_index(nodes)
     while len(nodes) > 1:
-        first, second = min(
-            itertools.combinations(nodes, 2), key=lambda pair: merge_cost(*insertion_order(*pair), index=index)
-        )
+        best_pair, _ = _find_best_pair(nodes, spatial_index, index)
+        if best_pair is None:
+            break
+        first, second = best_pair
         left, right = insertion_order(first, second)
         nodes.remove(first)
         nodes.remove(second)
-        nodes.append(ReadingOrderInnerNode(left, right, is_column=False))
+        spatial_index.delete_by_object(first)
+        spatial_index.delete_by_object(second)
+        merged = ReadingOrderInnerNode(left, right, is_column=False)
+        nodes.append(merged)
+        spatial_index.insert((merged.rect.x0, merged.rect.y0, merged.rect.x1, merged.rect.y1), merged)
     return nodes[0]
 
 

@@ -126,19 +126,28 @@ def build_spatial_index(nodes: list[ReadingOrderNode]) -> RectQuadTreeObjects:
 
 
 class _PairQueue:
-    """Candidate merge pairs, maintained incrementally across merges and prioritized by the merge cost lower bound.
+    """Candidate merge pairs, generated lazily via a spatial index and prioritized by the merge cost lower bound.
 
-    All pairs between the initial nodes are pushed once, in order of increasing lower bound on the merge cost (the
-    combined bounding box area minus the individual areas; the penalty for intersected lines can only increase the
-    actual merge cost). When two nodes are merged, the pairs for the newly created node are added (one pair per
-    remaining node); pairs whose nodes have been merged meanwhile become stale and are discarded when popped, so
-    every pair is generated exactly once over the whole greedy merge process (O(n²) pair generations in total,
-    instead of O(n²) per merge round).
+    Instead of eagerly pushing all O(n²) pairs of initial nodes, only pairs of nodes whose bounding boxes are at
+    most a "distance horizon" apart are considered; the horizon starts at the size of the largest text line and is
+    doubled whenever it proves insufficient. Only the pairs of one horizon step are in the heap at any time, so
+    memory usage stays proportional to the number of spatially close pairs instead of quadratic in the number of
+    nodes. Pairs whose nodes have been merged meanwhile become stale and are discarded when popped.
 
-    The first time a pair is popped (with a lower-bound key), its exact merge cost is computed and it is pushed
-    back with that exact key. Because the exact merge cost of a pair never changes and is bounded from below by
-    the keys of all pairs that have not been evaluated yet, a pair that is popped with an exact key is guaranteed
-    to have the smallest merge cost of all remaining pairs.
+    The horizon is doubled in two cases:
+    - The heap contains no more candidates, but nodes remain that could not yet be paired (repeatedly, until the
+      horizon covers the entire page).
+    - The best candidate pair has a distance of more than half of the current horizon. The pair generation is
+      "almost complete" in that case (only pairs with distance < horizon have been generated), so the horizon is
+      doubled and the candidates are reevaluated. This avoids merging pairs with a large relative distance
+      (where the merge cost lower bound tends to be unreliable) before considering closer pairs.
+
+    Each candidate pair is first pushed with a lower bound on the merge cost as the key (the combined bounding box
+    area minus the individual areas; the penalty for intersected lines can only increase the actual merge cost).
+    The first time a pair is popped, its exact merge cost is computed and it is pushed back with that exact key.
+    Because the exact merge cost of a pair never changes and is bounded from below by the keys of all pairs that
+    have not been evaluated yet, a pair that is popped with an exact key has the smallest merge cost of all pairs
+    within the current horizon.
     """
 
     def __init__(
@@ -153,48 +162,142 @@ class _PairQueue:
         self.heap: list[tuple[float, int, ReadingOrderNode, ReadingOrderNode]] = []
         self.exact: dict[tuple[int, int], float] = {}
         self.active: set[ReadingOrderNode] = set()
+        if not nodes:
+            self.entries = {}
+            self.node_index = None
+            self.horizon = 0.0
+            self.max_horizon = 0.0
+            return
+
+        all_rects = [node.rect for node in nodes]
+        bounds = (
+            min(rect.x0 for rect in all_rects),
+            min(rect.y0 for rect in all_rects),
+            max(rect.x1 for rect in all_rects),
+            max(rect.y1 for rect in all_rects),
+        )
+        self.node_index = RectQuadTreeObjects(bounds, capacity=8)
+        self.entries = {}
         for node in nodes:
-            self.add_node(node)
+            entry = _IndexEntry(node)
+            self.entries[id(node)] = entry
+            entry.entry_id = self.node_index.insert((node.rect.x0, node.rect.y0, node.rect.x1, node.rect.y1), entry)
+            self.active.add(node)
+
+        # Start with a horizon that covers the largest text line, and never more than what covers the whole page.
+        max_width = max(rect.width for rect in all_rects)
+        max_height = max(rect.height for rect in all_rects)
+        self.horizon = max(max_width, max_height)
+        self.max_horizon = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+        self._push_pairs()
 
     def _push(self, first: ReadingOrderNode, second: ReadingOrderNode, key: float) -> None:
         first, second = sorted((first, second), key=id)
         heapq.heappush(self.heap, (key, next(self.counter), first, second))
 
+    def _push_pairs(self) -> None:
+        """Generate all pairs of active nodes with distance < the current horizon, and push them to the heap."""
+        if self.node_index is None:
+            return
+        for node in self.active:
+            entry = self.entries[id(node)]
+            if entry.horizon >= self.horizon:
+                # The pairs of this node (with distance < horizon) have already been generated.
+                continue
+            rect = node.rect
+            area = (rect.x0 - self.horizon, rect.y0 - self.horizon, rect.x1 + self.horizon, rect.y1 + self.horizon)
+            for item in self.node_index.query(area):
+                other = item.obj.node
+                if id(other) > id(node) and other in self.active and _distance(node, other) < self.horizon:
+                    self._push(node, other, _lower_bound(node, other))
+            entry.horizon = self.horizon
+
     def add_node(self, node: ReadingOrderNode) -> None:
-        """Register a (newly created) node and push its pairs with all currently active nodes."""
-        for other in self.active:
-            self._push(node, other, _lower_bound(node, other))
+        """Register a (newly created) node and push its pairs with all active nodes within the horizon."""
+        if self.node_index is not None:
+            entry = _IndexEntry(node)
+            self.entries[id(node)] = entry
+            entry.entry_id = self.node_index.insert((node.rect.x0, node.rect.y0, node.rect.x1, node.rect.y1), entry)
         self.active.add(node)
+        if self.node_index is not None and self.horizon > 0:
+            rect = node.rect
+            area = (rect.x0 - self.horizon, rect.y0 - self.horizon, rect.x1 + self.horizon, rect.y1 + self.horizon)
+            for item in self.node_index.query(area):
+                other = item.obj.node
+                if other is not node and other in self.active and _distance(node, other) < self.horizon:
+                    self._push(node, other, _lower_bound(node, other))
+            self.entries[id(node)].horizon = self.horizon
 
     def remove_node(self, node: ReadingOrderNode) -> None:
         """Unregister a node that has been merged into another node (its pairs become stale)."""
         self.active.discard(node)
+        if self.node_index is not None:
+            entry = self.entries.pop(id(node))
+            self.node_index.delete(entry.entry_id)
+
+    def _double_horizon(self) -> bool:
+        """Double the distance horizon and generate the newly covered pairs (unless the page is covered already)."""
+        if self.node_index is None or self.horizon >= self.max_horizon:
+            return False
+        self.horizon = min(2 * self.horizon, self.max_horizon)
+        self._push_pairs()
+        return True
 
     def pop_best(self) -> tuple[tuple[ReadingOrderNode, ReadingOrderNode] | None, float]:
         """Pop the remaining mergeable pair with the smallest merge cost (None if there is no mergeable pair)."""
-        while self.heap:
-            key, _, first, second = heapq.heappop(self.heap)
-            if first not in self.active or second not in self.active:
-                # Stale pair: at least one of the nodes has already been merged into another node.
-                continue
-            pair_key = (id(first), id(second))
-            cost = self.exact.pop(pair_key, None)
-            if cost is None:
-                # First time this pair is popped: the key is only a lower bound on the merge cost.
-                if not self.is_mergeable(first, second):
+        while True:
+            while self.heap:
+                key, _, first, second = heapq.heappop(self.heap)
+                if first not in self.active or second not in self.active:
+                    # Stale pair: at least one of the nodes has already been merged into another node.
                     continue
-                cost = merge_cost(*insertion_order(first, second), index=self.index)
-                # Push the pair back with its exact merge cost as the key, so that it is popped again once no
-                # other pair can possibly beat it anymore (unless it becomes stale in the meantime).
-                self.exact[pair_key] = cost
-                self._push(first, second, cost)
-                continue
-            if math.isinf(cost):
-                # There is no mergeable pair left (non-mergeable pairs are treated as having an infinite merge
-                # cost, and all other pairs have become stale).
+                pair_key = (id(first), id(second))
+                cost = self.exact.pop(pair_key, None)
+                if cost is None:
+                    # First time this pair is popped: the key is only a lower bound on the merge cost.
+                    if _distance(first, second) > self.horizon / 2 and self._double_horizon():
+                        # The horizon might be too small to reliably identify the best pair: double the horizon,
+                        # then reevaluate which pair to select (this pair is pushed back with its lower bound).
+                        self._push(first, second, key)
+                        continue
+                    if not self.is_mergeable(first, second):
+                        continue
+                    cost = merge_cost(*insertion_order(first, second), index=self.index)
+                    # Push the pair back with its exact merge cost as the key, so that it is popped again once no
+                    # other pair can possibly beat it anymore (unless it becomes stale in the meantime).
+                    self.exact[pair_key] = cost
+                    self._push(first, second, cost)
+                    continue
+                if math.isinf(cost):
+                    # This pair is not mergeable (treated as having an infinite merge cost). Pairs with an exact
+                    # key always precede pairs with a lower-bound key, so any other exact-cost pair that is still
+                    # in the heap must also have an infinite cost, but more mergeable pairs may still be generated
+                    # when the horizon is doubled.
+                    if self._double_horizon():
+                        continue
+                    return None, math.inf
+                return (first, second), cost
+            if len(self.active) <= 1 or not self._double_horizon():
                 return None, math.inf
-            return (first, second), cost
-        return None, math.inf
+
+
+class _IndexEntry:
+    """Bookkeeping for a node in the spatial index: the entry id (for efficient removal) and the largest distance
+    horizon for which the pairs of this node have already been generated."""
+
+    __slots__ = ("node", "entry_id", "horizon")
+
+    def __init__(self, node: ReadingOrderNode):
+        self.node = node
+        self.entry_id = -1
+        self.horizon = 0.0
+
+
+def _distance(first: ReadingOrderNode, second: ReadingOrderNode) -> float:
+    """Distance between the bounding boxes of two nodes (0 if they overlap or touch)."""
+    dx = max(first.rect.x0 - second.rect.x1, second.rect.x0 - first.rect.x1, 0)
+    dy = max(first.rect.y0 - second.rect.y1, second.rect.y0 - first.rect.y1, 0)
+    return math.hypot(dx, dy)
 
 
 def _lower_bound(first: ReadingOrderNode, second: ReadingOrderNode) -> float:

@@ -188,7 +188,7 @@ class _PairQueue:
         max_width = max(rect.width for rect in all_rects)
         max_height = max(rect.height for rect in all_rects)
         self.horizon = max(max_width, max_height)
-        self.max_horizon = max(bounds[2] - bounds[0], bounds[3] - bounds[1])
+        self.max_horizon = self.max_horizon = math.hypot(bounds[2] - bounds[0], bounds[3] - bounds[1])
         self._push_pairs()
 
     def _push(self, first: ReadingOrderNode, second: ReadingOrderNode, key: float) -> None:
@@ -208,7 +208,11 @@ class _PairQueue:
             area = (rect.x0 - self.horizon, rect.y0 - self.horizon, rect.x1 + self.horizon, rect.y1 + self.horizon)
             for item in self.node_index.query(area):
                 other = item.obj.node
-                if id(other) > id(node) and other in self.active and _distance(node, other) < self.horizon:
+                if (
+                    id(other) > id(node)
+                    and other in self.active
+                    and entry.horizon <= _distance(node, other) < self.horizon
+                ):
                     self._push(node, other, _lower_bound(node, other))
             entry.horizon = self.horizon
 
@@ -347,11 +351,11 @@ def insertion_order(first: ReadingOrderNode, second: ReadingOrderNode) -> tuple[
     lower x-coordinates comes first. Otherwise, the node with the higher top coordinate (y0) comes first.
     """
     if first.rect.y0 < second.rect.y1 and second.rect.y0 < first.rect.y1 and (
-        first.rect.x1 < second.rect.x0 or second.rect.x1 < first.rect.x0
+        first.rect.x1 <= second.rect.x0 or second.rect.x1 <= first.rect.x0
     ):
         # The y-coordinates of both bounding boxes overlap and the x-coordinates don't, so these nodes are
         # horizontally next to each other: the one with the lower x coordinates comes first.
-        if first.rect.x1 < second.rect.x0:
+        if first.rect.x1 <= second.rect.x0:
             return first, second
         return second, first
 

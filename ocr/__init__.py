@@ -70,16 +70,16 @@ class Processor:
 
         preprocess(doc)
 
+        if self.debug_page:
+            # only keep the debug page
+            doc.select([self.debug_page - 1])
+
         ocgs = doc.get_ocgs()  # Dict: {xref: {'name': ..., 'on': bool, ...}}
         hidden_ocgs = [xref for xref, info in ocgs.items() if not info.get("on", True)]
         if hidden_ocgs:
             # Hidden OCGs cannot be reliably dealt with. The document ist most likely digitally-born anyway.
             logging.info("Hidden OCGs detected. Skipping processing.")
         else:
-            if self.debug_page:
-                # only keep the debug page
-                doc.select([self.debug_page - 1])
-
             for page_index in range(doc.page_count):
                 page_number = page_index + 1
                 logging.info(f"{os.path.basename(in_path)}, page {page_number}/{doc.page_count}")

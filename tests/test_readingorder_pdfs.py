@@ -9,7 +9,10 @@ import pymupdf
 import pytest
 from pymupdf import TEXT_ALIGN_CENTER, TEXT_ALIGN_RIGHT
 
-from ocr.readingorder import _PairQueue, can_merge_into_column, sort_lines, ReadingOrderLeaf, TextLine
+from ocr.readingorder import can_merge_into_column, sort_lines
+from ocr.readingorder.queue import _PairQueue
+from ocr.readingorder.tree import ReadingOrderLeaf
+from ocr.textline import TextLine
 
 def _create_line(rect: pymupdf.Rect, text: str) -> TextLine:
     return TextLine(rect=rect, text=text, derotated_rect=pymupdf.Rect(), orientation=0, confidence=1, words=[])

@@ -12,7 +12,7 @@ import textractcaller.t_call as t_call
 
 from ocr.textract.textract_api_schema import TDocument
 from ocr.textract.textract_schema import Document
-from ocr.readingorder import TextLine
+from ocr.textline import TextLine
 
 
 MAX_DIMENSION_POINTS = 2000

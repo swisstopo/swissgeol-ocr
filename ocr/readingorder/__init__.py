@@ -64,9 +64,16 @@ def build_column_trees(
     top coordinate (y0) goes on the left branch and the node with the lower top coordinate on the right branch. The
     resulting trees are marked with is_column=True, so that they can become the ReadingOrderBlocks that are returned
     by the sort_lines method. When no more merging is possible, the list of all trees constructed so far is returned.
+
+    Unlike in build_reading_order_tree, merges whose combined bounding box intersects another line are not allowed
+    at all here (infinite merge cost): such a line (e.g. a short indented label like "(moraine)") must be merged
+    into the column at its correct vertical position first, instead of being appended at the end of the column.
     """
     nodes = list(leaf_nodes)
-    queue = _PairQueue(nodes, index, lambda first, second: can_merge_into_column(first, second), line_median)
+    queue = _PairQueue(
+        nodes, index, lambda first, second: can_merge_into_column(first, second), line_median,
+        allow_intersected_lines=False,
+    )
     while len(nodes) > 1:
         best_pair, _ = queue.pop_best()
         if best_pair is None:

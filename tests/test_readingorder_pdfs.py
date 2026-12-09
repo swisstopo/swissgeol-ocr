@@ -182,6 +182,41 @@ def test_sort_lines_with_interruption(single_column_with_interruption_doc):
 
 
 @pytest.fixture
+def indented_label_doc(pdf_dir):
+    # Test case inspired by Asset 33120.pdf page 9 (simplified): a short, slightly indented label line such as
+    # "(moraine)" vertically overlaps both the full-width line above and the full-width line below it. The label
+    # should become part of the description column, in its natural vertical position.
+    doc = pymupdf.Document()
+    page = doc.new_page()
+
+    # Depth column on the left, description column on the right; insert_textbox places the text baseline at
+    # rect.y0 + 1.075 * fontsize, so the resulting line spans are ~15pt tall and vertically overlap by a few
+    # points, like in the scanned original.
+    fontsize = 11
+    def insert(text, x, baseline):
+        page.insert_textbox(pymupdf.Rect(x, baseline - 1.075 * fontsize, x + 300, baseline + 0.6 * fontsize),
+                            text, fontsize=fontsize)
+
+    insert("Sable moyen a fin, avec qq graviers rhodaniens", 27.6, 111.5)
+    insert("(moraine)", 28.5, 124.5)
+    insert("- de 4.60 a 5.10 : avec passages de sable fin", 27.7, 133.5)
+    insert("ou de limon argileux, moyen a assez compact", 39.4, 144.5)
+    insert("- de 5.10 a 5.40 : assez compact", 28.3, 154)
+
+    if pdf_dir:
+        doc.save(pdf_dir / "indented_label.pdf")
+    return doc
+
+
+def test_indented_label_merges_into_column(indented_label_doc):
+    _test_reading_order(indented_label_doc, (
+        "Sable moyen a fin, avec qq graviers rhodaniens (moraine) "
+        "- de 4.60 a 5.10 : avec passages de sable fin ou de limon argileux, moyen a assez compact "
+        "- de 5.10 a 5.40 : assez compact"
+    ))
+
+
+@pytest.fixture
 def table_with_gaps_doc(pdf_dir):
     # Test case inspired by Asset 7138.pdf page 52.
     doc = pymupdf.Document()
@@ -379,11 +414,11 @@ def test_sort_lines_with_depths_and_paragraph(interval_column_paragraph_doc):
     _test_reading_order(interval_column_paragraph_doc, (
         "1 "
         "10-20m "
+        "20-30m "
         "brauner, siltigen bis stark siltigen Feinsand "
         "mit wechselndem Grobsand-Kiesanteil (vereinzelt bis reichlich) "
         "brauner, siltigen bis stark siltigen Feinsand mit wechselndem Grobsand-Kiesanteil "
         "brauner, tonigen Kies mit viel Sand "
-        "20-30m "
         "Die tonig-siltigen Schwemmlehme haben eine relativ niedrige "
         "Scherfestigkeit und eine hohe Setzungsempfindlichkeit. "
         "Die sandigen Schwemmablagerungen haben wesentlich bessere Eigenschaften. "

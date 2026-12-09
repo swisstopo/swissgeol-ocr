@@ -71,6 +71,7 @@ def merge_cost(
     second: ReadingOrderNode,
     index: RectQuadTreeObjects | None = None,
     line_median: float = 0.0,
+    allow_intersected_lines: bool = True,
 ) -> float:
     """Padded area of the bounding box around both nodes, minus the padded areas of the individual nodes.
 
@@ -80,7 +81,8 @@ def merge_cost(
     in first or second, are added as a penalty (using the spatial index over all individual lines). A line only
     counts towards this penalty if the y-coordinate of its midpoint is between combined.y0 and combined.y1, and if
     it is either entirely above the last text line in second, or not entirely to the right of the last text line in
-    second.
+    second. If allow_intersected_lines is False, then such an intersected line does not just increase the merge
+    cost, but makes the pair unmergeable (infinite merge cost).
     """
     combined = pymupdf.Rect(first.rect).include_rect(second.rect)
     cost = (
@@ -97,6 +99,8 @@ def merge_cost(
             if id(line) not in contained and combined.y0 <= midpoint_y <= combined.y1 and (
                 line.rect.y1 <= last_line.rect.y0 or line.rect.x0 < last_line.rect.x1
             ):
+                if not allow_intersected_lines:
+                    return math.inf
                 cost += _padded_area(line.rect, line_median)
     return cost
 
@@ -138,10 +142,12 @@ class _PairQueue:
         index: RectQuadTreeObjects | None,
         is_mergeable: Callable[[ReadingOrderNode, ReadingOrderNode], bool],
         line_median: float = 0.0,
+        allow_intersected_lines: bool = True,
     ):
         self.index = index
         self.is_mergeable = is_mergeable
         self.line_median = line_median
+        self.allow_intersected_lines = allow_intersected_lines
         self.counter = itertools.count()
         self.heap: list[tuple[float, int, ReadingOrderNode, ReadingOrderNode]] = []
         self.exact: dict[tuple[int, int], float] = {}
@@ -254,7 +260,12 @@ class _PairQueue:
                         # then reevaluate which pair to select (this pair is pushed back with its lower bound).
                         self._push(first, second, key)
                         continue
-                    cost = merge_cost(*insertion_order(first, second), index=self.index, line_median=self.line_median)
+                    cost = merge_cost(
+                        *insertion_order(first, second),
+                        index=self.index,
+                        line_median=self.line_median,
+                        allow_intersected_lines=self.allow_intersected_lines,
+                    )
                     # Push the pair back with its exact merge cost as the key, so that it is popped again once no
                     # other pair can possibly beat it anymore (unless it becomes stale in the meantime).
                     self.exact[pair_key] = cost

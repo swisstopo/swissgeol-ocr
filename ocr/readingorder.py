@@ -3,6 +3,7 @@ import heapq
 import itertools
 import logging
 import math
+import statistics
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 
@@ -161,9 +162,11 @@ class _PairQueue:
         nodes: list[ReadingOrderNode],
         index: RectQuadTreeObjects | None,
         is_mergeable: Callable[[ReadingOrderNode, ReadingOrderNode], bool],
+        line_median: float = 0.0,
     ):
         self.index = index
         self.is_mergeable = is_mergeable
+        self.line_median = line_median
         self.counter = itertools.count()
         self.heap: list[tuple[float, int, ReadingOrderNode, ReadingOrderNode]] = []
         self.exact: dict[tuple[int, int], float] = {}
@@ -220,7 +223,7 @@ class _PairQueue:
                     and entry.horizon <= _distance(node, other) < self.horizon
                     and self.is_mergeable(node, other)
                 ):
-                    self._push(node, other, _lower_bound(node, other))
+                    self._push(node, other, _lower_bound(node, other, self.line_median))
             entry.horizon = self.horizon
 
     def add_node(self, node: ReadingOrderNode) -> None:
@@ -241,7 +244,7 @@ class _PairQueue:
                     and _distance(node, other) < self.horizon
                     and self.is_mergeable(node, other)
                 ):
-                    self._push(node, other, _lower_bound(node, other))
+                    self._push(node, other, _lower_bound(node, other, self.line_median))
             self.entries[id(node)].horizon = self.horizon
 
     def remove_node(self, node: ReadingOrderNode) -> None:
@@ -276,7 +279,7 @@ class _PairQueue:
                         # then reevaluate which pair to select (this pair is pushed back with its lower bound).
                         self._push(first, second, key)
                         continue
-                    cost = merge_cost(*insertion_order(first, second), index=self.index)
+                    cost = merge_cost(*insertion_order(first, second), index=self.index, line_median=self.line_median)
                     # Push the pair back with its exact merge cost as the key, so that it is popped again once no
                     # other pair can possibly beat it anymore (unless it becomes stale in the meantime).
                     self.exact[pair_key] = cost
@@ -314,20 +317,38 @@ def _distance(first: ReadingOrderNode, second: ReadingOrderNode) -> float:
     return math.hypot(dx, dy)
 
 
-def _lower_bound(first: ReadingOrderNode, second: ReadingOrderNode) -> float:
+def _padded_area(rect: pymupdf.Rect, line_median: float) -> float:
+    """Area of a rect, inflated by `line_median` in both dimensions.
+
+    Padding the bounding box of a merged node with the typical line size favours compact, roughly square blocks
+    (such as text columns) over unrealistically wide or flat ones (such as two lines from adjacent columns):
+    the inflation term grows with the perimeter of the box, so stretching a box in one dimension costs more.
+    """
+    return (rect.width + line_median) * (rect.height + line_median)
+
+
+def _lower_bound(first: ReadingOrderNode, second: ReadingOrderNode, line_median: float) -> float:
     """Lower bound on the merge cost of a pair of nodes (the penalty for intersected lines can only increase it).
 
-    Computed as the area of the combined bounding box minus the individual areas, using pure arithmetic (without
-    constructing an intermediate pymupdf.Rect, which is expensive).
+    Computed as the padded area of the combined bounding box minus the padded areas of the individual nodes, using
+    pure arithmetic (without constructing an intermediate pymupdf.Rect, which is expensive).
     """
     x0 = min(first.rect.x0, second.rect.x0)
     y0 = min(first.rect.y0, second.rect.y0)
     x1 = max(first.rect.x1, second.rect.x1)
     y1 = max(first.rect.y1, second.rect.y1)
-    return (x1 - x0) * (y1 - y0) - first.area - second.area
+    return (
+        (x1 - x0 + line_median) * (y1 - y0 + line_median)
+        - (first.rect.width + line_median) * (first.rect.height + line_median)
+        - (second.rect.width + line_median) * (second.rect.height + line_median)
+    )
 
 
-def build_column_trees(leaf_nodes: list[ReadingOrderNode], index: RectQuadTreeObjects | None = None) -> list[ReadingOrderNode]:
+def build_column_trees(
+    leaf_nodes: list[ReadingOrderNode],
+    index: RectQuadTreeObjects | None = None,
+    line_median: float = 0.0,
+) -> list[ReadingOrderNode]:
     """Pre-processing step: combine obvious columns into fixed binary trees.
 
     Uses the same greedy merge logic as build_reading_order_tree: repeatedly combine the two nodes with the smallest
@@ -337,7 +358,7 @@ def build_column_trees(leaf_nodes: list[ReadingOrderNode], index: RectQuadTreeOb
     by the sort_lines method. When no more merging is possible, the list of all trees constructed so far is returned.
     """
     nodes = list(leaf_nodes)
-    queue = _PairQueue(nodes, index, lambda first, second: can_merge_into_column(first, second))
+    queue = _PairQueue(nodes, index, lambda first, second: can_merge_into_column(first, second), line_median)
     while len(nodes) > 1:
         best_pair, _ = queue.pop_best()
         if best_pair is None:
@@ -376,17 +397,28 @@ def insertion_order(first: ReadingOrderNode, second: ReadingOrderNode) -> tuple[
     return second, first
 
 
-def merge_cost(first: ReadingOrderNode, second: ReadingOrderNode, index: RectQuadTreeObjects | None = None) -> float:
-    """Area of the bounding box around both nodes, minus the sum of the areas of the individual nodes.
+def merge_cost(
+    first: ReadingOrderNode,
+    second: ReadingOrderNode,
+    index: RectQuadTreeObjects | None = None,
+    line_median: float = 0.0,
+) -> float:
+    """Padded area of the bounding box around both nodes, minus the padded areas of the individual nodes.
 
-    Negative values are possible (when the bounding boxes overlap) and preferred. Additionally, the bounding box
-    areas of all lines that intersect the combined bounding box, but are not contained (as leaves) in first or
-    second, are added as a penalty (using the spatial index over all individual lines). A line only counts towards
-    this penalty if the y-coordinate of its midpoint is between combined.y0 and combined.y1, and if it is either
-    entirely above the last text line in second, or not entirely to the right of the last text line in second.
+    The padding (see _padded_area) biases the greedy merge towards compact, square-ish blocks instead of very wide
+    or very flat ones. Negative values are possible (when the bounding boxes overlap) and preferred. Additionally,
+    the bounding box areas of all lines that intersect the combined bounding box, but are not contained (as leaves)
+    in first or second, are added as a penalty (using the spatial index over all individual lines). A line only
+    counts towards this penalty if the y-coordinate of its midpoint is between combined.y0 and combined.y1, and if
+    it is either entirely above the last text line in second, or not entirely to the right of the last text line in
+    second.
     """
     combined = pymupdf.Rect(first.rect).include_rect(second.rect)
-    cost = combined.get_area() - first.area - second.area
+    cost = (
+        _padded_area(combined, line_median)
+        - _padded_area(first.rect, line_median)
+        - _padded_area(second.rect, line_median)
+    )
     if index is not None:
         last_line = second.leaves()[-1]
         contained = set(id(line) for line in first.leaves() + second.leaves())
@@ -396,24 +428,28 @@ def merge_cost(first: ReadingOrderNode, second: ReadingOrderNode, index: RectQua
             if id(line) not in contained and combined.y0 <= midpoint_y <= combined.y1 and (
                 line.rect.y1 <= last_line.rect.y0 or line.rect.x0 < last_line.rect.x1
             ):
-                cost += line.rect.get_area()
+                cost += _padded_area(line.rect, line_median)
     return cost
 
 
-def build_reading_order_tree(nodes: list[ReadingOrderNode], index: RectQuadTreeObjects | None = None) -> ReadingOrderNode:
+def build_reading_order_tree(
+    nodes: list[ReadingOrderNode],
+    index: RectQuadTreeObjects | None = None,
+    line_median: float = 0.0,
+) -> ReadingOrderNode:
     """Combine the given nodes into a single binary tree.
 
-    Repeatedly, the two nodes are combined where the area of the bounding box around both nodes minus the sum of the
-    areas of the individual nodes is smallest (negative values allowed and preferred, i.e. overlapping nodes take
-    priority). The node with the higher top coordinate (y0) becomes the left branch and the node with the lower top
-    coordinate becomes the right branch.
+    Repeatedly, the two nodes are combined where the padded area of the bounding box around both nodes minus the
+    padded areas of the individual nodes is smallest (negative values allowed and preferred, i.e. overlapping nodes
+    take priority). The node with the higher top coordinate (y0) becomes the left branch and the node with the lower
+    top coordinate becomes the right branch.
 
     Instead of evaluating all pairs of nodes in every merge round, a priority queue of candidate pairs is
     maintained incrementally across merges (see _PairQueue): pairs are popped in order of increasing lower bound
     on the merge cost, and a pair whose exact merge cost cannot be beaten by any other pair anymore is merged
     next, without ever computing the exact merge cost of most pairs.
     """
-    queue = _PairQueue(nodes, index, lambda first, second: True)
+    queue = _PairQueue(nodes, index, lambda first, second: True, line_median)
     while len(nodes) > 1:
         best_pair, _ = queue.pop_best()
         if best_pair is None:
@@ -453,6 +489,9 @@ def sort_lines(text_lines: list[TextLine]) -> list[ReadingOrderBlock]:
         return []
     leaf_nodes = [ReadingOrderLeaf(line) for line in text_lines]
     index = build_spatial_index(leaf_nodes)
-    columns = build_column_trees(leaf_nodes, index)
-    tree = build_reading_order_tree(columns, index)
+    # Median of min(width, height) over all lines: the typical line size, used to pad bounding boxes in the merge
+    # cost so that compact, square-ish blocks are preferred over unrealistically wide or flat ones.
+    line_median = statistics.median(min(line.rect.width, line.rect.height) for line in text_lines)
+    columns = build_column_trees(leaf_nodes, index, line_median)
+    tree = build_reading_order_tree(columns, index, line_median)
     return collect_blocks(tree)

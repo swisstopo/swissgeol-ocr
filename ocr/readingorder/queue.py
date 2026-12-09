@@ -250,6 +250,7 @@ class _PairQueue:
                 key, _, first, second = heapq.heappop(self.heap)
                 if first not in self.active or second not in self.active:
                     # Stale pair: at least one of the nodes has already been merged into another node.
+                    self.exact.pop((id(first), id(second)), None)
                     continue
                 pair_key = (id(first), id(second))
                 cost = self.exact.pop(pair_key, None)

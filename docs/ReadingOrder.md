@@ -20,7 +20,13 @@ Most PDF viewers follow the order in which words are _defined_ in the source of 
 
 ## Implementation
 
-This repository implements a reading order detection that works well for most of our documents. The implementation is based on a number of heuristic rules. Intuitively speaking, the reading order tries to detect and follow columns where relevant, whilst enforcing the constraint that text that is clearly above or clearly to the left of other text, should always be read first. A number of unit tests automatically verify that the reading order implementation behaves as expected.
+This repository implements a reading order detection that works well for most of our documents. The implementation is based on a number of heuristic rules. The reading order tries to detect and follow columns where relevant. A number of unit tests automatically verify that the reading order implementation behaves as expected.
+
+At a high level, the algorithm greedily combines the text lines of a page into a binary tree and then derives the reading order from this tree:
+
+1. **Column pre-processing**: Text lines that obviously belong to the same column (vertically close, horizontally well-aligned, little empty space between them) are combined into fixed blocks first. These blocks are kept contiguous in the final result.
+2. **Global merge**: The column blocks and the remaining individual lines are repeatedly combined, always merging the pair of blocks that fits most compactly together. Whenever two blocks are merged, the block that is clearly above the other, or clearly to the left when they are horizontally next to each other, is placed first.
+3. **Reading order extraction**: Reading the leaves of the resulting tree from left to right yields the detected reading order, with column blocks and ungrouped individual lines each forming a separate block in the result.
 
 ## Limitations
 The current reading order logic only considers the position (bounding box) of each word on the page. The accuracy could potentially be improved by considering additional features, such as visual page layout elements (table borders, background colors, etc.) or text semantics (i.e. the actual meaning of the words, and whether the order in which we read them produces a sensible text).

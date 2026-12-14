@@ -4,6 +4,26 @@ import pymupdf
 from ocr.mask import Mask
 
 
+def _subtract_rect(rect: pymupdf.Rect, other: pymupdf.Rect) -> list[pymupdf.Rect]:
+    """Return the part of `rect` that does not overlap with `other`, as up to 4 rectangles.
+
+    Returns an empty list if `other` fully covers `rect`, and `[rect]` itself if they don't intersect.
+    """
+    intersection = rect & other
+    if intersection.is_empty:
+        return [rect]
+    pieces = []
+    if intersection.y0 > rect.y0:
+        pieces.append(pymupdf.Rect(rect.x0, rect.y0, rect.x1, intersection.y0))
+    if intersection.y1 < rect.y1:
+        pieces.append(pymupdf.Rect(rect.x0, intersection.y1, rect.x1, rect.y1))
+    if intersection.x0 > rect.x0:
+        pieces.append(pymupdf.Rect(rect.x0, intersection.y0, intersection.x0, intersection.y1))
+    if intersection.x1 < rect.x1:
+        pieces.append(pymupdf.Rect(intersection.x1, intersection.y0, rect.x1, intersection.y1))
+    return pieces
+
+
 def find_old_ocr_rects(page: pymupdf.Page) -> list[pymupdf.Rect]:
     bboxes = page.get_bboxlog()
     """Return a list of bounding boxes for existing OCR text.
@@ -93,14 +113,20 @@ def clean_old_ocr_aggressive(page: pymupdf.Page) -> Mask:
         if (boxType == "fill-text" or boxType == "stroke-text" or boxType == "fill-path") and not rect.is_empty:
             mask.add_rect(rect)
             possibly_visible_text.add(rect)
+            # Any part of a previously covered text rect that is drawn over again becomes visible again, so it should
+            # not be redacted. Only the overlapping part is revealed; the non-overlapping part stays invisible.
+            overlapping = {invisible_rect for invisible_rect in invisible_text if rect.intersects(invisible_rect)}
+            for invisible_rect in overlapping:
+                invisible_text.remove(invisible_rect)
+                for piece in _subtract_rect(invisible_rect, pymupdf.Rect(rect.x0 - 1, rect.y0 - 1, rect.x1 + 1, rect.y1 + 1)):
+                    invisible_text.add(piece)
+                intersection = rect & invisible_rect
+                mask.add_rect(intersection)
+                possibly_visible_text.add(intersection)
         if boxType == "fill-image":
-            to_be_removed = set()
-            for text_rect in possibly_visible_text:
-                if rect.contains(text_rect):
-                    invisible_text.add(text_rect)
-                    to_be_removed.add(text_rect)
-            for text_rect in to_be_removed:
-                possibly_visible_text.remove(text_rect)
+            contained = {text_rect for text_rect in possibly_visible_text if rect.contains(text_rect)}
+            invisible_text |= contained
+            possibly_visible_text -= contained
             mask.remove_rect(rect)
 
     counter = 0

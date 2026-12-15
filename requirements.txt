@@ -1,5 +1,5 @@
 amazon-textract-caller
-backoff
+
 pymupdf >= 2.1
 reportlab
 python-dotenv
@@ -11,3 +11,4 @@ boto3
 boto3-stubs[essential,s3,textract]
 pytest
 numpy
+fastquadtree

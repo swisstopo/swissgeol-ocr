@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from mypy_boto3_s3 import S3ServiceResource
 from mypy_boto3_s3.service_resource import Bucket
@@ -55,7 +56,9 @@ def connect(settings: ApiSettings) -> Client:
     return Client(
         s3_input=session.resource('s3', endpoint_url=settings.s3_input_endpoint),
         s3_output=session.resource('s3', endpoint_url=settings.s3_output_endpoint),
-        textract=textract_session.client('textract')
+        textract=textract_session.client('textract', config=Config(
+            retries={'max_attempts': 3, 'mode': 'standard'}
+        ))
     )
 
 

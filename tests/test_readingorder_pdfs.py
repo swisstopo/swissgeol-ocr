@@ -9,10 +9,27 @@ import pymupdf
 import pytest
 from pymupdf import TEXT_ALIGN_CENTER, TEXT_ALIGN_RIGHT
 
-from ocr.readingorder import sort_lines, TextLine
+from ocr.readingorder import can_merge_into_column, sort_lines
+from ocr.readingorder.queue import _PairQueue
+from ocr.readingorder.tree import ReadingOrderLeaf
+from ocr.textline import TextLine
 
 def _create_line(rect: pymupdf.Rect, text: str) -> TextLine:
     return TextLine(rect=rect, text=text, derotated_rect=pymupdf.Rect(), orientation=0, confidence=1, words=[])
+
+
+def _test_reading_order(doc: pymupdf.Document, expected_text: str):
+    text = doc[0].get_text("dict")
+    lines = [
+        _create_line(pymupdf.Rect(span['bbox']), span['text'])
+        for block in text['blocks']
+        for line in block['lines']
+        for span in line['spans']
+    ]
+
+    text = " ".join([line.text for block in sort_lines(lines) for line in block.lines])
+    assert text == expected_text, "Extracted text does not match expected reading order."
+
 
 @pytest.fixture
 def two_columns_doc(pdf_dir):
@@ -45,21 +62,13 @@ def two_columns_doc(pdf_dir):
     return doc
 
 def test_sort_lines(two_columns_doc):
-    text = two_columns_doc[0].get_text("dict")
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    text = " ".join([line.text for block in sort_lines(lines) for line in block.lines])
-    assert text == (
+    _test_reading_order(two_columns_doc, (
         "Das Bundesamt für Landestopografie swisstopo ist das Geoinformationszentrum der Schweiz. "
         "Die Landesgeologie von swisstopo ist das Kompetenzzentrum des Bundes für die Erhebung, Analyse, Lagerung "
         "und Bereitstellung geologischer Daten von nationalem Interesse. Sie erarbeitet geologische Grundlagendaten, "
         "2D- und 3D-Modelle und leitet das unterirdische Forschungslabor Mont Terri in St-Ursanne. 1"
-    )
+    ))
+
 
 @pytest.fixture
 def doc_with_header(pdf_dir):
@@ -85,22 +94,10 @@ def doc_with_header(pdf_dir):
 
 
 def test_sort_lines_with_headers(doc_with_header):
-    text = doc_with_header[0].get_text("dict")
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    sorted_blocks = sort_lines(lines)
-    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
-
-    expected_text = (
+    _test_reading_order(doc_with_header, (
         "Header Die Landesgeologie von swisstopo ist das Kompetenzzentrum des Bundes für die Erhebung, Analyse, "
         "Lagerung und Bereitstellung geologischer Daten von nationalem Interesse."
-    )
-    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
+    ))
 
 @pytest.fixture
 def single_column_with_sidenotes_doc(pdf_dir):
@@ -134,20 +131,8 @@ def single_column_with_sidenotes_doc(pdf_dir):
 
 
 def test_sort_lines_with_sidenotes(single_column_with_sidenotes_doc):
-    text = single_column_with_sidenotes_doc[0].get_text("dict")
-
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    sorted_blocks = sort_lines(lines)
-    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
-
     # Expected reading order: Main text should be read first, then side notes
-    expected_text = (
+    _test_reading_order(single_column_with_sidenotes_doc, (
         "Die Landesgeologie von swisstopo ist das Kompetenzzentrum des Bundes für die Erhebung, Analyse, Lagerung "
         "und Bereitstellung geologischer Daten von nationalem Interesse. Sie erarbeitet geologische Grundlagendaten, "
         "2D- und 3D-Modelle und leitet das unterirdische Forschungslabor Mont Terri. Das Mont Terri Projekt "
@@ -155,9 +140,80 @@ def test_sort_lines_with_sidenotes(single_column_with_sidenotes_doc):
         "geotechnischen Charakterisierung einer Tonformation (Opalinus-Ton). "
         "Hinweis: Swisstopo ist das Bundesamt für Landestopografie. "
         "Hinweis 2: Das Mont Terri Forschungslabor is in St-Ursanne."
-    )
+    ))
 
-    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
+
+@pytest.fixture
+def single_column_with_interruption_doc(pdf_dir):
+    doc = pymupdf.Document()
+    page = doc.new_page()
+
+    # Bounding boxes for text
+    main_text_rect = pymupdf.Rect(170, 0, 370, 400)  # Main text column
+    interruption_rect = pymupdf.Rect(50, 150, 150, 250)
+
+    # Main text
+    page.insert_textbox(main_text_rect, (
+        "Die Landesgeologie von swisstopo ist das Kompetenzzentrum des Bundes für die Erhebung, Analyse, Lagerung "
+        "und Bereitstellung geologischer Daten von nationalem Interesse. Sie erarbeitet geologische Grundlagendaten, "
+        "2D- und 3D-Modelle und leitet das unterirdische Forschungslabor Mont Terri. Das Mont Terri Projekt "
+        "ist ein internationales Forschungsprojekt zur hydrogeologischen, geochemischen und "
+        "geotechnischen Charakterisierung einer Tonformation (Opalinus-Ton)."
+    ))
+
+    # Side notes
+    page.insert_textbox(interruption_rect, "XX")
+
+    if pdf_dir:
+        doc.save(pdf_dir / "single_column_with_interruption.pdf")
+    return doc
+
+
+def test_sort_lines_with_interruption(single_column_with_interruption_doc):
+    # Expected reading order: Interruption before main text
+    _test_reading_order(single_column_with_interruption_doc, (
+        "XX "
+        "Die Landesgeologie von swisstopo ist das Kompetenzzentrum des Bundes für die Erhebung, Analyse, Lagerung "
+        "und Bereitstellung geologischer Daten von nationalem Interesse. Sie erarbeitet geologische Grundlagendaten, "
+        "2D- und 3D-Modelle und leitet das unterirdische Forschungslabor Mont Terri. Das Mont Terri Projekt "
+        "ist ein internationales Forschungsprojekt zur hydrogeologischen, geochemischen und "
+        "geotechnischen Charakterisierung einer Tonformation (Opalinus-Ton)."
+    ))
+
+
+@pytest.fixture
+def indented_label_doc(pdf_dir):
+    # Test case inspired by Asset 33120.pdf page 9 (simplified): a short, slightly indented label line such as
+    # "(moraine)" vertically overlaps both the full-width line above and the full-width line below it. The label
+    # should become part of the description column, in its natural vertical position.
+    doc = pymupdf.Document()
+    page = doc.new_page()
+
+    # Depth column on the left, description column on the right; insert_textbox places the text baseline at
+    # rect.y0 + 1.075 * fontsize, so the resulting line spans are ~15pt tall and vertically overlap by a few
+    # points, like in the scanned original.
+    fontsize = 11
+    def insert(text, x, baseline):
+        page.insert_textbox(pymupdf.Rect(x, baseline - 1.075 * fontsize, x + 300, baseline + 0.6 * fontsize),
+                            text, fontsize=fontsize)
+
+    insert("Sable moyen a fin, avec qq graviers rhodaniens", 27.6, 111.5)
+    insert("(moraine)", 28.5, 124.5)
+    insert("- de 4.60 a 5.10 : avec passages de sable fin", 27.7, 133.5)
+    insert("ou de limon argileux, moyen a assez compact", 39.4, 144.5)
+    insert("- de 5.10 a 5.40 : assez compact", 28.3, 154)
+
+    if pdf_dir:
+        doc.save(pdf_dir / "indented_label.pdf")
+    return doc
+
+
+def test_indented_label_merges_into_column(indented_label_doc):
+    _test_reading_order(indented_label_doc, (
+        "Sable moyen a fin, avec qq graviers rhodaniens (moraine) "
+        "- de 4.60 a 5.10 : avec passages de sable fin ou de limon argileux, moyen a assez compact "
+        "- de 5.10 a 5.40 : assez compact"
+    ))
 
 
 @pytest.fixture
@@ -184,24 +240,10 @@ def table_with_gaps_doc(pdf_dir):
 
 
 def test_table_with_gaps(table_with_gaps_doc):
-    text = table_with_gaps_doc[0].get_text("dict")
-
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    sorted_blocks = sort_lines(lines)
-    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
-
-    # Expected reading order: Main text should be read first, then side notes
-    expected_text = (
+    _test_reading_order(
+        table_with_gaps_doc,
         "1 2 3 4 5 6 7 8 9 10 Hinweis: Swisstopo ist das Bundesamt für Landestopografie."
     )
-
-    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
 
 
 @pytest.fixture
@@ -253,19 +295,7 @@ def overlap_doc(pdf_dir):
 
 
 def test_overlap(overlap_doc):
-    text = overlap_doc[0].get_text("dict")
-
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    sorted_blocks = sort_lines(lines)
-    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
-    expected_text = "One Two Three"
-    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
+    _test_reading_order(overlap_doc, "One Two Three")
 
 
 @pytest.fixture
@@ -278,7 +308,7 @@ def split_text_doc(pdf_dir):
     page.insert_textbox(pymupdf.Rect(0, 0, 400, 20), "This is the first line")
     page.insert_textbox(pymupdf.Rect(0, 10, 400, 30), "This is the second line")
     page.insert_textbox(pymupdf.Rect(0, 20, 400, 40), "This is")
-    page.insert_textbox(pymupdf.Rect(50, 19, 400, 40), "line three")
+    page.insert_textbox(pymupdf.Rect(45, 19, 400, 40), "line three")
     page.insert_textbox(pymupdf.Rect(0, 30, 400, 50), "And this is")
     page.insert_textbox(pymupdf.Rect(62, 29, 400, 50), "line four")
     page.insert_textbox(pymupdf.Rect(0, 40, 400, 60), "This is the fifth line")
@@ -289,19 +319,10 @@ def split_text_doc(pdf_dir):
 
 
 def test_split_text(split_text_doc):
-    text = split_text_doc[0].get_text("dict")
-
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    sorted_blocks = sort_lines(lines)
-    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
-    expected_text = "This is the first line This is the second line This is line three And this is line four This is the fifth line"
-    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
+    _test_reading_order(
+        split_text_doc,
+        "This is the first line This is the second line This is line three And this is line four This is the fifth line"
+    )
 
 
 @pytest.fixture
@@ -323,19 +344,11 @@ def multiple_diagonal_lines_doc(pdf_dir):
 
 
 def test_multiple_diagonal_lines(multiple_diagonal_lines_doc):
-    text = multiple_diagonal_lines_doc[0].get_text("dict")
+    _test_reading_order(
+        multiple_diagonal_lines_doc,
+        "Short This is a medium line This is a long long long long long line"
+    )
 
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    sorted_blocks = sort_lines(lines)
-    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
-    expected_text = "Short This is a medium line This is a long long long long long line"
-    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
 
 def draw(page: pymupdf.Page, text: str, rect: pymupdf.Rect):
     page.insert_textbox(rect, text)
@@ -398,33 +411,40 @@ def interval_column_paragraph_doc(pdf_dir):
 
 
 def test_sort_lines_with_depths_and_paragraph(interval_column_paragraph_doc):
-    text = interval_column_paragraph_doc[0].get_text("dict")
-
-    lines = [
-        _create_line(pymupdf.Rect(span['bbox']), span['text'])
-        for block in text['blocks']
-        for line in block['lines']
-        for span in line['spans']
-    ]
-
-    # Sort the lines using reading order
-    sorted_blocks = sort_lines(lines)
-    extracted_text = " ".join([line.text for block in sorted_blocks for line in block.lines])
-
-    expected_text = (
+    _test_reading_order(interval_column_paragraph_doc, (
+        "1 "
         "10-20m "
+        "20-30m "
         "brauner, siltigen bis stark siltigen Feinsand "
         "mit wechselndem Grobsand-Kiesanteil (vereinzelt bis reichlich) "
         "brauner, siltigen bis stark siltigen Feinsand mit wechselndem Grobsand-Kiesanteil "
-        "20-30m "
-        "1 "  # even better would be to have this page number read first, but this is ok for now
         "brauner, tonigen Kies mit viel Sand "
         "Die tonig-siltigen Schwemmlehme haben eine relativ niedrige "
         "Scherfestigkeit und eine hohe Setzungsempfindlichkeit. "
         "Die sandigen Schwemmablagerungen haben wesentlich bessere Eigenschaften. "
         "30-40m 40-50m "
         "Humus Sauberer Kies mit viel Sand"
+    ))
+
+
+def test_non_mergeable_pairs_are_filtered_before_enqueueing():
+    """Regression test: pairs that can never form a column must be filtered before enqueueing.
+
+    In a grid of labels that are vertically separated by more than their heights, no pair can ever be merged into
+    a column. The column preprocessing should then give up quickly, without expanding the distance horizon across
+    the whole page and building quadratic-sized heaps.
+    """
+    lines = [
+        _create_line(pymupdf.Rect(x * 110, y * 25, x * 110 + 80, y * 25 + 10), f"({x},{y})")
+        for x in range(10)
+        for y in range(10)
+    ]
+    nodes = [ReadingOrderLeaf(line) for line in lines]
+    queue = _PairQueue(nodes, index=None, is_mergeable=can_merge_into_column)
+
+    pair, _ = queue.pop_best()
+
+    assert pair is None
+    assert len(queue.heap) <= 2 * len(lines), (
+        f"Heap should stay small when no pairs can be merged, but it contains {len(queue.heap)} pairs"
     )
-
-    assert extracted_text == expected_text, "Extracted text does not match expected reading order."
-
